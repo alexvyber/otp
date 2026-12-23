@@ -21,12 +21,13 @@
 #
 
 # Discovery only reads the sources and the module lists below.
-INVENTORY_GOALS := $(filter inventory inventory-test,$(MAKECMDGOALS))
+INVENTORY_TARGETS := inventory inventory-test coverage-build coverage-run coverage-query coverage-test
+INVENTORY_GOALS := $(filter $(INVENTORY_TARGETS),$(MAKECMDGOALS))
 ifeq ($(INVENTORY_GOALS),)
 include $(ERL_TOP)/make/target.mk
 
 include $(ERL_TOP)/make/$(TARGET)/otp.mk
-else ifneq ($(filter-out inventory inventory-test,$(MAKECMDGOALS)),)
+else ifneq ($(filter-out $(INVENTORY_TARGETS),$(MAKECMDGOALS)),)
 $(error Run inventory targets separately from normal build targets)
 endif
 
@@ -206,10 +207,7 @@ TEST_SPEC_FILES= emulator.spec \
 
 ifneq ($(INVENTORY_GOALS),)
 
-# Pass generated module names together with the original source module.
-INVENTORY_SUITES = $(filter %_SUITE,$(MODULES)) \
-  $(join $(addsuffix :,$(NO_OPT_MODULES)),$(addsuffix _SUITE:no_opt,$(NO_OPT))) \
-  $(join $(addsuffix :,$(STRIPPED_TYPES_MODULES)),$(addsuffix _SUITE:stripped_types,$(STRIPPED_TYPES)))
+include inventory/modules.mk
 INVENTORY_SPEC ?= emulator.spec
 
 .PHONY: inventory inventory-test
@@ -218,6 +216,14 @@ inventory:
 
 inventory-test:
 	@escript inventory/emulator_inventory_tests.erl $(INVENTORY_SUITES)
+
+.PHONY: coverage-build coverage-run coverage-query coverage-test
+export WORK OTP_REV JOBS TIMEOUT RETRIES TEST SUITE ALL FUNCTION SOURCE VIEW GAPS
+coverage-build coverage-run coverage-query:
+	@python3 -B -m native_coverage $(patsubst coverage-%,%,$@)
+
+coverage-test:
+	@python3 -B -m native_coverage.tests
 
 else
 
