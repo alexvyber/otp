@@ -35,7 +35,11 @@ scan(File) ->
     Context = maps:merge(Imports, Defined),
     Functions = maps:from_list(
         [{key(F,A), clauses(F,Cs,Context)} || {function,_,F,A,Cs} <- Forms]),
-    {M, #{exports => [key(F,A) || {F,A} <- Exports],
+    %% Match test_server_ctrl's ~tw rendering, including quoted atoms.
+    Labels = maps:from_list([{F,unicode:characters_to_binary(io_lib:format("~tw",[F]))}
+                             || {F,1} <- Exports]),
+    {M, #{labels => Labels,
+          exports => [key(F,A) || {F,A} <- Exports],
           on_load => [key(F,A) || {attribute,_,on_load,{F,A}} <- Forms],
           functions => Functions}}.
 

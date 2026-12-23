@@ -37,7 +37,8 @@ from . import build, index, plan, profiles
 def attempt(work, manifest, ebin, folder, key, timeout):
     start = time.monotonic()
     suite, _, case, _ = json.loads(key) if key else ("native_idle_SUITE", [], "idle", 1)
-    result = profiles.measure(work, manifest, ebin, folder, suite, case, timeout)
+    result = profiles.measure(work, manifest, ebin, folder, suite, case,
+                              timeout or (600 if f"{suite}:{case}" in profiles.TIMETRAPS else 180))
     return round((time.monotonic() - start) * 1000), result
 
 
@@ -110,7 +111,7 @@ def run(work, env, jobs):
         (ebin / "assigned.json").write_text(json.dumps([json.loads(k) for k in keys]) + "\n")
         print(json.dumps(dict(inputs=ebin.name, assigned=len(keys))), flush=True)
         campaign(db, work, manifest, catalog, ebin, keys, jobs,
-                 int(env.get("TIMEOUT") or 180), int(env.get("RETRIES") or 0))
+                 int(env.get("TIMEOUT") or 0), int(env.get("RETRIES") or 0))
         print(json.dumps(index.summary(db)))
 
 

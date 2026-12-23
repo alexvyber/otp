@@ -26,7 +26,7 @@ import subprocess
 
 from . import isolation
 from .build import HERE, TEST, digest, environment
-from .profiles import VM_ARGS, llvm
+from .profiles import TIMETRAPS, VM_ARGS, llvm
 
 REVIEWED = frozenset("""
     packed_registers apply_last apply_last_bif heap_sizes big_lists fconv
@@ -136,14 +136,25 @@ def compile_inputs(tree, env, ebin, files):
                               HERE / "native_coverage_cth.erl", HERE / "native_idle_SUITE.erl",
                               HERE / "native_scan.erl"])
 
+    # This suite inspects the options tuple that deterministic erlc omits.
+    metadata = target / "module_info_SUITE.erl"
+    original = files["original"]
+    special = []
+    if metadata in original:
+        original.remove(metadata)
+        special.append(([], [metadata]))
+
     def compile_batch(batch):
         opts, paths = batch
-        subprocess.run([tree / "bin/erlc", "-W0", "+deterministic", "+debug_info",
+        # Without +deterministic the debug data records the compiler cwd.
+        # Keep it stable across fresh input directories so resume can verify it.
+        cwd = target if metadata in paths else ebin
+        subprocess.run([tree / "bin/erlc", "-W0", "+debug_info",
                         "-I", target, "-o", ebin, *opts, *paths],
-                       env=env, cwd=ebin, check=True)
+                       env=env, cwd=cwd, check=True)
 
-    batches = [(OPTIONS[kind], paths[i:i+6]) for kind, paths in files.items()
-               for i in range(0, len(paths), 6)]
+    batches = special + [(["+deterministic", *OPTIONS[kind]], paths[i:i+6])
+                         for kind, paths in files.items() for i in range(0, len(paths), 6)]
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(compile_batch, batches))
     subprocess.run([tree / "bin/erl", "-noshell", "-pa", ebin, "-eval",
@@ -190,7 +201,10 @@ def prepare(work, ebin):
     version = (tree / "erts/vsn.mk").read_text()
     erts, = re.findall(r"^VSN\s*=\s*(\S+)", version, re.M)
     otp = (tree / "OTP_VERSION").read_text().split(".")[0]
-    manifest.update(elf_id=build_id, framework=framework,
+    labels = {f"{m}:{case}": label for m in selected
+              for case, label in graph[m]["labels"].items() if case != label}
+    manifest.update(elf_id=build_id, framework=framework, labels=labels,
+                    timetraps=TIMETRAPS, compile_metadata=sorted(selected & {"module_info_SUITE"}),
                     classification=digest(ebin / "classification.json"),
                     runtime=dict(otp=otp, erts=erts, flavor="jit"),
                     engine={f.name: digest(f) for f in HERE.glob("*.py") if f.name != "tests.py"},

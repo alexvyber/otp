@@ -188,6 +188,33 @@ class Observations(Temp):
                               SUITE, CASE)
         self.assertRaises(ValueError, profiles.verify_log, LOG + LOG, SUITE, CASE)
 
+    def test_quoted_identity(self):
+        for name, rendered in [("ERL-365", "'ERL-365'"), ("case", "'case'")]:
+            self.events.write_text("".join(json.dumps(dict(phase=p, suite=SUITE,
+                testcase=name, groups=[])) + "\n" for p in ("start", "finish")))
+            self.log.write_text(LOG.replace(CASE, rendered))
+            args = self.work, SUITE, name, 42, RUNTIME
+            self.assertEqual(profiles.verify(*args, label=rendered), self.raw)
+            self.assertRaises(ValueError, profiles.verify, *args)
+            self.assertRaises(ValueError, profiles.verify, *args, label="'other'")
+            self.assertRaises(ValueError, profiles.verify, self.work, SUITE, "other",
+                              42, RUNTIME, label=rendered)
+            self.log.write_text(LOG.replace(CASE, rendered).replace("=result ok", "=result failed"))
+            self.assertRaises(ValueError, profiles.verify, *args, label=rendered)
+
+    def test_deadlines(self):
+        slow = json.dumps(["binary_SUITE", [], "bad_terms", 1])
+        for key, timeout, expected in [(slow, 0, 600), (slow, 17, 17), (KEY, 0, 180)]:
+            with patch.object(profiles, "measure") as measure:
+                runner.attempt(self.work, {}, self.work, self.work, key, timeout)
+                self.assertEqual(measure.call_args.args[-1], expected)
+        with patch.object(profiles, "launch", side_effect=ValueError("stop")) as start:
+            for name, multiplier in [("bad_terms", "2"), ("more_bad_terms", "1")]:
+                manifest = dict(binary="beam.smp", timetraps=profiles.TIMETRAPS)
+                self.assertRaisesRegex(ValueError, "stop", profiles.measure, self.work,
+                                       manifest, self.work, self.work, "binary_SUITE", name, 600)
+                self.assertEqual(start.call_args.args[0][-1], multiplier)
+
     def test_bad_profiles(self):
         other = self.work / "43.profraw"
         other.write_bytes(b"child")
@@ -444,6 +471,14 @@ class Isolation(Temp):
             held = [(KEY, group, "[]")]
             self.assertEqual(isolation.classify(held, {}), (held, []))
 
+    def test_compile_without_metadata_suite(self):
+        (self.work / "calls.json").write_text("{}")
+        with patch.object(subprocess, "run") as call:
+            plan.compile_inputs(self.work, {}, self.work, {"original": []})
+        batches = [c.args[0] for c in call.call_args_list if c.args[0][0].name == "erlc"]
+        self.assertTrue(batches)
+        self.assertTrue(all("+deterministic" in cmd for cmd in batches))
+
     def test_source_guards(self):
         def generate(source, name, selected):
             item = dict(suite=name, source=source, variant="no_opt")
@@ -539,6 +574,26 @@ class BuiltOTP(Temp):
         self.assertNotIn(SUITE, self.manifest["framework"])
         self.assertEqual(self.manifest["runtime"]["flavor"], "jit")
 
+    def test_compiler_metadata_and_labels(self):
+        self.assertEqual(self.manifest["compile_metadata"], ["module_info_SUITE"])
+        # Fresh inputs must still match the immutable resume manifest.
+        target = WORK / "otp/erts/emulator/test"
+        plan.compile_inputs(WORK / "otp", dict(build.environment(self.work),
+                            ERL_FLAGS="+S 2:2 +A 1 -start_epmd false"), self.work,
+                            {"original": [target / "module_info_SUITE.erl"]})
+        self.assertEqual(build.digest(self.work / "module_info_SUITE.beam"),
+                         self.manifest["inputs"]["module_info_SUITE.beam"])
+        self.assertEqual(self.manifest["labels"]["prim_eval_SUITE:ERL-365"], "'ERL-365'")
+        self.assertNotIn(LABEL, self.manifest["labels"])
+        self.assertEqual(self.manifest["timetraps"], {"binary_SUITE:bad_terms": 2})
+        expr = """
+            true = lists:keymember(options, 1, module_info_SUITE:module_info(compile)),
+            false = lists:keymember(options, 1, beam_SUITE:module_info(compile)),
+            halt().
+        """
+        subprocess.run([WORK / "otp/bin/erl", *profiles.VM_ARGS, "-pa", self.ebin, "-eval", expr],
+                       cwd=self.work, env=build.environment(self.work), check=True, timeout=60)
+
     def test_probe(self):
         pid, sha, counters = profiles.measure(WORK, self.manifest, self.ebin,
                                               self.work, SUITE, CASE, 180)
@@ -590,7 +645,8 @@ class BuiltOTP(Temp):
     def test_generated_and_framework_probes(self):
         for suite, case in [("bs_match_misc_no_opt_SUITE", "bad_bs_match"),
                             ("bs_construct_stripped_types_SUITE", "append_empty_is_same"),
-                            ("atomics_SUITE", "bad")]:
+                            ("atomics_SUITE", "bad"), ("module_info_SUITE", "info"),
+                            ("prim_eval_SUITE", "ERL-365")]:
             with self.subTest(suite=suite):
                 folder = self.work / suite
                 folder.mkdir()
@@ -610,7 +666,7 @@ class BuiltOTP(Temp):
                  {ok,M} = cover:compile(filename:join(Source,atom_to_list(M)++".erl"))
              end || M <- Mods],
             [idle] = native_idle_SUITE:all(),
-            ok = native_coverage_cth:run(Dir, Log, "native_idle_SUITE", "idle"),
+            ok = native_coverage_cth:run(Dir, Log, "native_idle_SUITE", "idle", "1"),
             [begin
                  {ok,{M,{Hit,0}}} = cover:analyse(M,coverage,module),
                  {ok,Calls} = cover:analyse(M,calls,clause),
