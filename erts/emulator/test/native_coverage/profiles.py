@@ -50,10 +50,11 @@ def launch(args, folder, env, timeout):
         return proc.pid
 
 
-def verify_log(text, suite, case):
+def verify_log(text, suite, case, framework=False):
     records = re.split(r"^=case\s+", text, flags=re.M)[1:]
     names = [r.splitlines()[0].strip() for r in records]
-    expected = [suite + ":" + fn for fn in ("init_per_suite", case, "end_per_suite")]
+    owner = "ct_framework" if framework else suite
+    expected = [owner + ":init_per_suite", suite + ":" + case, owner + ":end_per_suite"]
     if names != expected or any(re.findall(r"^=result\s+(\w+)", r, re.M) != ["ok"]
                                 for r in records):
         raise ValueError("Unexpected CT records or callback failure")
@@ -65,7 +66,7 @@ def verify_log(text, suite, case):
             raise ValueError("Bad CT count for " + field)
 
 
-def verify(folder, suite, case, pid, runtime):
+def verify(folder, suite, case, pid, runtime, framework=False):
     result = json.loads((folder / "result.json").read_text())
     counts = result.pop("counts")
     if result != dict(runtime, pid=pid):
@@ -79,7 +80,7 @@ def verify(folder, suite, case, pid, runtime):
             dict(phase=p, suite=suite, testcase=case, groups=[]) for p in ("start", "finish")]:
         raise ValueError("Unexpected CT events")
     log, = folder.glob("ct_run.*/*.logs/run.*/suite.log")
-    verify_log(log.read_text(), suite, case)
+    verify_log(log.read_text(), suite, case, framework)
     raw, = folder.glob("*.profraw")
     if raw.name != f"{pid}.profraw" or not raw.stat().st_size:
         raise ValueError("Empty or foreign profile")
@@ -145,5 +146,6 @@ def measure(work, manifest, ebin, folder, suite, case, timeout):
     pid = launch([binary.parent / "erlexec", *VM_ARGS, "-pa", ebin, "-eval",
                   "ok=apply(native_coverage_cth,run,init:get_plain_arguments()),halt().",
                   "-extra", ebin, folder, suite, case], folder, env, timeout)
-    raw = verify(folder, suite, case, pid, manifest["runtime"])
+    raw = verify(folder, suite, case, pid, manifest["runtime"],
+                 suite in manifest.get("framework", []))
     return pid, digest(raw), export(raw, binary, tree, manifest["elf_id"])
