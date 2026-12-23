@@ -158,6 +158,11 @@ measured revision, and records per-test C/C++ function entries and
 branch outcomes. The first supported isolation unit is a single
 `beam_SUITE` case. Other cases get explicit dispositions in the index.
 
+The [coverage explorer](../erts/emulator/test/coverage_explorer/README.md)
+reads a campaign's SQLite index and matching source tree. Use it to
+trace a test to individual C/C++ branch outcomes, find tests reaching
+a source location, inspect idle counts and compare campaigns.
+
 Writing tests
 -------------
 
