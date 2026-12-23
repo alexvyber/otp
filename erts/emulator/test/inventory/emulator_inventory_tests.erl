@@ -18,8 +18,8 @@
 %%
 %% %CopyrightEnd%
 %%
-%% Run in a separate VM. Fixtures below are Erlang forms, not suite files
-%% that Common Test could discover during an ordinary emulator test run.
+%% Run in a separate VM. Keep synthetic suites and generated variants out
+%% of the emulator test directory.
 -module(emulator_inventory_tests).
 -mode(compile).
 -include_lib("eunit/include/eunit.hrl").
@@ -27,18 +27,40 @@
 
 main(Modules) ->
     File = "inventory/emulator_inventory.erl",
-    {ok,Mod,Bin} = compile:file(File, [binary,report,warnings_as_errors,{d,'TEST'}]),
-    {module,Mod} = code:load_binary(Mod, File, Bin),
-    Tests = {timeout,120,fun() -> real_suites(Modules) end},
+    {ok,_} = cover:start(),
+    {ok,Mod} = cover:compile(File, [{d,'TEST'}]),
+    Tests = {timeout,600,fun() -> real_suites(Modules) end},
     case eunit:test([?MODULE,Tests], [verbose]) of
-        ok -> ok;
+        ok -> check_coverage(Mod);
         error -> halt(1)
+    end.
+
+check_coverage(Mod) ->
+    {ok,{Mod,{Hit,Miss}}} = cover:analyse(Mod, coverage, module),
+    {ok,Lines} = cover:analyse(Mod, coverage, line),
+    {ok,Functions} = cover:analyse(Mod, calls, function),
+    {ok,Clauses} = cover:analyse(Mod, calls, clause),
+    Missing = [L || {{_,L},{0,1}} <- Lines],
+    Uncalled = [FA || {FA,0} <- Functions ++ Clauses],
+    io:format("~p: ~p/~p executable lines, ~p functions, ~p clauses~n",
+              [Mod,Hit,Hit+Miss,length(Functions),length(Clauses)]),
+    case {Hit > 0,Miss,Uncalled} of
+        {true,0,[]} -> ok;
+        _ ->
+            io:format(standard_error, "Missed lines ~w, uncalled functions or clauses ~w~n",
+                      [Missing,Uncalled]),
+            halt(1)
     end.
 
 %% Keep this independent of how the inventory expands groups.
 real_suites(Modules) ->
-    Default = scan("emulator.spec", Modules),
-    ?assertEqual(Default, scan("emulator.spec", lists:reverse(Modules))),
+    All = emulator_inventory:inventory("all", Modules),
+    #{reports := Reports,unresolved := 0} = All,
+    ?assertEqual(filelib:wildcard("emulator*.spec"),
+                 [binary_to_list(S) || #{spec := S} <- Reports]),
+    lists:foreach(fun check_report/1, Reports),
+    Default = plan("emulator.spec", Reports),
+    ?assertEqual(Default, emulator_inventory:inventory("emulator.spec", lists:reverse(Modules))),
     #{suites := Suites} = Default,
     Originals = [S || #{variant := original} = S <- Suites],
     Variants = [S || #{variant := Kind} = S <- Suites, Kind =/= original],
@@ -47,8 +69,15 @@ real_suites(Modules) ->
     Generated = [atom_to_list(M) ++ ".erl" || #{suite := M} <- Variants],
     ?assertEqual(Files, lists:sort(filelib:wildcard("*_SUITE.erl") -- Generated)),
     ?assertEqual(105, length(Originals)),
-    ?assertEqual(10, length([ok || #{variant := no_opt} <- Variants])),
-    ?assertEqual(7, length([ok || #{variant := stripped_types} <- Variants])),
+    Stripped = [bs_bincomp,bs_construct,bs_match_bin,bs_match_int,
+                bs_match_tail,bs_match_misc,bs_utf],
+    NoOpt = [bs_bit_binaries,guard,map|Stripped],
+    Expected = lists:sort([{atom_to_list(B) ++ "_" ++ atom_to_list(K) ++ "_SUITE",
+                            atom_to_list(B) ++ "_SUITE.erl",K}
+                           || {K,Bases} <- [{no_opt,NoOpt},{stripped_types,Stripped}],
+                              B <- Bases]),
+    ?assertEqual(Expected, lists:sort([{atom_to_list(M),binary_to_list(F),K}
+                                      || #{suite := M,source := F,variant := K} <- Variants])),
     lists:foreach(fun(#{source := F,cases := Cs}) ->
         [Base] = [C || #{source := Source,cases := C} <- Originals, Source =:= F],
         ?assertEqual(paths(Base), paths(Cs))
@@ -63,24 +92,50 @@ real_suites(Modules) ->
                        skip_reasons := [<<"Benchmark only">>]}, C)
     end, Skips),
     ?assertEqual(3, length([ok || #{testcase := upgrade} <- cases(nif_SUITE, Default)])),
-    ?assertEqual(case os:type() of {win32,_} -> 0; _ -> 10 end,
-                 length(cases(os_signal_SUITE, Default))),
+    Signals = case os:type() of {win32,_} -> 0; _ -> 10 end,
+    ?assertEqual(Signals, length(cases(os_signal_SUITE, Default))),
+    ?assertEqual(2244 + Signals, maps:get(case_count, Default)),
     ?assertEqual(false, code:is_loaded(beam_SUITE)),
     ?assertEqual(false, code:is_loaded(trace_sessions)),
-    verify_specs(Modules),
-    compare_with_ct(Default).
+    verify_specs(Reports),
+    verify_union(All, Default),
+    compare_with_ct(All, Originals, Variants).
 
-scan(Spec, Modules) ->
-    #{suites := Suites, case_count := Count} = Report =
-        emulator_inventory:inventory(Spec, Modules),
+plan(Spec, Reports) ->
+    [Plan] = [R || #{spec := S} = R <- Reports, binary_to_list(S) =:= Spec],
+    Plan.
+
+check_report(#{suites := Suites,case_count := Count} = Report) ->
     ?assertEqual([], [S || #{status := unresolved} = S <- Suites]),
     ?assertEqual(0, maps:get(unresolved, Report)),
-    Ids = [Id || #{cases := Cs} <- Suites, #{id := Id} <- Cs],
+    ?assertEqual([], maps:get(unmatched_skip_rules, Report)),
+    ?assertEqual(length(Suites), maps:get(suite_count, Report)),
+    Ids = ids(Report),
     ?assertEqual(Count, length(Ids)),
     ?assertEqual(Count, length(lists:usort(Ids))),
-    Decoded = json:decode(iolist_to_binary(json:encode(Report))),
-    ?assertEqual(Count, maps:get(<<"case_count">>, Decoded)),
-    Report.
+    Decoded = json:decode(iolist_to_binary(emulator_inventory:encode(Report))),
+    ?assertEqual(Count, maps:get(<<"case_count">>, Decoded)).
+
+ids(#{suites := Suites}) ->
+    [maps:get(id, C) || S <- Suites, C <- maps:get(cases, S)].
+
+verify_union(#{case_index := Index,reports := Reports,unselected := Audit,
+               case_count := Count}, Default) ->
+    Expected = lists:sort([{Id,maps:get(spec,R)} || R <- Reports, Id <- ids(R)]),
+    ?assertEqual(Expected, lists:sort([{I,S} || #{id := I,specs := Ss} <- Index, S <- Ss])),
+    ?assertEqual(length(lists:usort([I || {I,_} <- Expected])), Count),
+    ?assertEqual(Count, length(Index)),
+    ?assertEqual([[erts_debug_SUITE,[interpreter_size_bench],interpreter_size_bench,1],
+                  [estone_SUITE,[estone_bench],estone_bench,1],
+                  [float_SUITE,[],cmp_integer,1],
+                  [map_SUITE,[benchmarks],benchmarks,1]],
+                 [I || #{id := I} <- Index] -- ids(Default)),
+    ?assertEqual([[map_no_opt_SUITE,[benchmarks],benchmarks,1] |
+                  [[port_bif_SUITE,[command_e],N,1] ||
+                      N <- [command_e_1,command_e_2,command_e_3,command_e_4]]],
+                 lists:append([Cs || #{group_cases := Cs} <- Audit])),
+    [Signal] = [Fs || #{suite := os_signal_SUITE,other_exports := Fs} <- Audit],
+    ?assert(lists:member(t_sigcont, Signal)).
 
 cases(Mod, #{suites := Suites}) ->
     [Cases] = [Cs || #{suite := M,cases := Cs} <- Suites, M =:= Mod],
@@ -89,45 +144,151 @@ cases(Mod, #{suites := Suites}) ->
 paths(Cs) ->
     [{Name,Path} || #{id := [_,Path,Name,_]} <- Cs].
 
-verify_specs(Modules) ->
-    GH = scan("emulator_gh.spec", Modules),
+verify_specs(Reports) ->
+    GH = plan("emulator_gh.spec", Reports),
+    ?assertEqual(ids(plan("emulator.spec", Reports)), ids(GH)),
     ?assertEqual(15, maps:get(skipped_cases, GH)),
     ?assertEqual([t_dynamic_resource_call],
                  [N || #{testcase := N,skip_reasons := [_]} <- cases(nif_SUITE, GH)]),
-    Smoke = scan("emulator_smoke.spec", Modules),
+    Smoke = plan("emulator_smoke.spec", Reports),
+    ?assertEqual(25, maps:get(case_count, Smoke)),
     ?assertEqual(3, maps:get(skipped_cases, Smoke)),
     ?assertEqual([{fpe,[]},{cmp_integer,[]}], paths(cases(float_SUITE, Smoke))),
-    Bench = scan("emulator_bench.spec", Modules),
+    Bench = plan("emulator_bench.spec", Reports),
+    ?assertEqual(23, maps:get(case_count, Bench)),
     ?assertEqual(0, maps:get(skipped_cases, Bench)),
     ?assertMatch([#{groups := [#{properties := [#{repeat := 50}]}]}],
                  cases(estone_SUITE, Bench)),
     ?assertMatch([#{groups := [#{properties := [#{repeat := 10}]}]}],
                  cases(map_SUITE, Bench)),
-    ?assertEqual(14, maps:get(suite_count, scan("emulator_trace.spec", Modules))),
-    ?assertEqual(1, maps:get(suite_count, scan("emulator_node_container_SUITE.spec", Modules))).
+    ?assertMatch(#{suite_count := 14,case_count := 438},
+                 plan("emulator_trace.spec", Reports)),
+    ?assertMatch(#{suite_count := 1,case_count := 20},
+                 plan("emulator_node_container_SUITE.spec", Reports)).
 
-%% Only the tests compile and load suites. Compare discovery with compiled
-%% callbacks and Common Test on dynamic, parallel, mixed and ordinary lists.
-compare_with_ct(Report) ->
-    load(trace_sessions),
-    lists:foreach(fun(M) ->
-        load(M),
-        Defs = ct_groups:find_groups(M, all, all, M:groups()),
-        Expanded = ct_groups:expand_groups(M:all(), Defs, M),
-        Expected = ct_paths(ct_groups:delete_subs(Expanded, Expanded), []),
-        ?assertEqual(Expected, paths(cases(M, Report)))
-    end, [port_trace_SUITE,match_spec_SUITE,dirty_nif_SUITE,nif_SUITE,
-          receive_SUITE,beam_SUITE]).
+%% Use the compiled callbacks and CT's own group expansion as an independent
+%% check. Two suites require BIFs introduced in OTP 30.
+compare_with_ct(#{reports := Reports,unselected := Audit}, Originals, Variants) ->
+    load(trace_sessions, "trace_sessions.erl", []),
+    Modules = [M || #{suite := M} <- Originals ++ Variants],
+    Excluded = case list_to_integer(erlang:system_info(otp_release)) of
+                   N when N >= 30 -> [];
+                   _ -> [binary_SUITE,bitops_SUITE]
+               end,
+    io:format(user, "Checking compiled Common Test declarations for ~p suites. "
+                    "Excluded on this OTP release: ~w~n",
+              [length(Modules -- Excluded),Excluded]),
+    with_directory(fun(Dir) ->
+        lists:foreach(fun(#{suite := M} = S) ->
+            case lists:member(M, Excluded) of
+                true -> ok;
+                false -> compile_suite(S, Dir)
+            end
+        end, Originals ++ Variants)
+    end),
+    lists:foreach(fun(M) -> check_exports(M, Reports, Audit) end, Modules -- Excluded),
+    lists:foreach(fun(#{spec := Spec,suites := Suites} = Report) ->
+        [{_,TS}] = ct_testspec:collect_tests_from_file([binary_to_list(Spec)], false),
+        {Run,_} = ct_testspec:prepare_tests(TS, node()),
+        Expected = case Run of
+                       [{_,all,all}] -> [{M,all} || M <- Modules];
+                       _ -> [{M,Ts} || {_,M,Ts} <- Run]
+                   end,
+        ?assertEqual(lists:sort([M || {M,_} <- Expected]),
+                     lists:sort([M || #{suite := M} <- Suites])),
+        lists:foreach(fun({M,Ts}) ->
+            case lists:member(M, Excluded) of
+                true -> ok;
+                false -> compare_cases(M, Ts, cases(M, Report))
+            end
+        end, Expected)
+    end, Reports).
 
-load(M) ->
-    File = atom_to_list(M) ++ ".erl",
-    {ok,M,Bin} = compile:file(File, [binary,report_errors]),
+ct_definitions(M) ->
+    Groups = case erlang:function_exported(M, groups, 0) of
+                 true -> M:groups();
+                 false -> []
+             end,
+    ct_groups:find_groups(M, all, all, Groups).
+
+%% Account for every compiled arity-one export, including helpers. A case
+%% reached only through a nested group must not appear as a dormant group.
+check_exports(M, Reports, Audit) ->
+    Selected = [{N,P} || R <- Reports, [S,P,N,_] <- ids(R), S =:= M],
+    Reached = lists:usort(lists:append([P || {_,P} <- Selected])),
+    Unused = [{N,[Name || {Name,_} <- P]} ||
+                 {N,[{G,_}|_] = P} <- ct_paths(ct_definitions(M), []),
+                 not lists:member(G, Reached)],
+    [#{group_cases := GroupIds,other_exports := Other}] =
+        [A || #{suite := S} = A <- Audit, S =:= M],
+    ?assertEqual({M,lists:sort(Unused)},
+                 {M,lists:sort([{N,P} || [_,P,N,_] <- GroupIds])}),
+    Names = [N || {N,1} <- M:module_info(exports)] --
+        [module_info,init_per_suite,end_per_suite],
+    Known = lists:usort([N || {N,_} <- Selected ++ Unused]),
+    ?assertEqual({M,lists:sort(Names)}, {M,lists:sort(Known ++ Other)}).
+
+compare_cases(M, Tests, Cases) ->
+    Defs = ct_definitions(M),
+    All = case Tests of
+              all -> M:all();
+              _ -> [case T of {G,all} -> {group,G}; _ -> T end || T <- Tests]
+          end,
+    Expanded = ct_groups:expand_groups(All, Defs, M),
+    Expected = ct_paths(ct_groups:delete_subs(Expanded, Expanded), []),
+    Actual = [{N,[{G,[ct_property(P) || P <- Ps]} || #{name := G,properties := Ps} <- Gs]}
+              || #{testcase := N,groups := Gs} <- Cases],
+    ?assertEqual({M,Expected}, {M,Actual}),
+    lists:foreach(fun(#{id := [Suite,P,N,I],testcase := Test,groups := Gs,occurrence := J}) ->
+        ?assertEqual({M,[G || #{name := G} <- Gs],Test,J}, {Suite,P,N,I})
+    end, Cases),
+    ?assert(lists:all(fun({N,_}) -> erlang:function_exported(M, N, 1) end, Expected)),
+    ?assertEqual(lists:seq(1,length(Expected)), [I || #{order := I} <- Cases]).
+
+ct_property(P) when is_atom(P) -> P;
+ct_property(P) ->
+    [Pair] = maps:to_list(P),
+    Pair.
+
+compile_suite(#{variant := original,suite := M,source := Src}, _) ->
+    load(M, binary_to_list(Src), []);
+compile_suite(#{variant := Kind,suite := M,source := Src}, Dir) ->
+    %% Match the Makefile's module rename before preprocessing ?MODULE.
+    {ok,Source} = file:read_file(Src),
+    Name = atom_to_binary(M),
+    Old = filename:rootname(Src),
+    New = binary:replace(Source, <<"-module(",Old/binary,").">>,
+                         <<"-module(",Name/binary,").">>),
+    ?assertNotEqual(Source, New),
+    Options = case Kind of
+                  no_opt -> [no_copt,no_postopt,no_ssa_opt,no_bsm_opt];
+                  stripped_types -> [strip_types]
+              end,
+    File = filename:join(Dir, atom_to_list(M) ++ ".erl"),
+    ok = file:write_file(File, New, [exclusive]),
+    try load(M, File, [{i,"."}|Options])
+    after ok = file:delete(File)
+    end.
+
+load(M, File, Options) ->
+    {ok,M,Bin} = compile:file(File, [binary,report_errors|Options]),
     {module,M} = code:load_binary(M, File, Bin).
+
+with_directory(Test) ->
+    Temp = os:getenv("TMPDIR", os:getenv("TEMP", "/tmp")),
+    Dir = filename:absname(filename:join(Temp, "inventory-" ++ os:getpid() ++ "-" ++
+                                              integer_to_list(erlang:unique_integer([positive])))),
+    ok = file:make_dir(Dir),
+    try Test(Dir)
+    after ok = file:del_dir(Dir)
+    end.
 
 ct_paths([H|T], Path) -> ct_paths(H, Path) ++ ct_paths(T, Path);
 ct_paths([], _) -> [];
 ct_paths({conf,Props,_,Children,_}, Path) ->
-    ct_paths(Children, Path ++ [proplists:get_value(name, Props)]);
+    Group = proplists:get_value(name, Props),
+    Properties = proplists:delete(suite, proplists:delete(name, Props)),
+    ct_paths(Children, Path ++ [{Group,Properties}]);
 ct_paths({_,Name}, Path) -> [{Name,Path}];
 ct_paths(Name, Path) when is_atom(Name) -> [{Name,Path}].
 
@@ -194,21 +355,110 @@ empty_and_skipped_test() ->
     ?assertMatch(#{status := skipped,cases := [],reason := <<"disabled">>},
                  fixture("{skip,disabled}", "[]")).
 
+%% A private directory exercises the real testspec parser and epp. No
+%% source tree files need to be renamed or changed to simulate failures.
+workspace(Spec, Test) ->
+    with_directory(fun(Dir) ->
+        {ok,Old} = file:get_cwd(),
+        ok = file:set_cwd(Dir),
+        Files = [{"emulator.spec",Spec},
+                 {"bad_SUITE.erl","-module(bad_SUITE).\n-error(invalid).\n"},
+                 {"good_SUITE.erl","-module(good_SUITE).\n"
+                                   "-export([all/0,x/1]).\n"
+                                   "all() -> [x].\nx(_) -> error(do_not_run).\n"}],
+        try
+            [ok = file:write_file(F, B, [exclusive]) || {F,B} <- Files],
+            Test()
+        after
+            [file:delete(F) || {F,_} <- Files],
+            ok = file:set_cwd(Old)
+        end
+    end).
+
+-define(ALL_SUITES, "{suites,\"../emulator_test\",all}.\n").
+
 unresolved_suite_test() ->
-    Report = emulator_inventory:inventory("emulator.spec", ["missing_SUITE","beam_SUITE"]),
-    ?assertMatch(#{unresolved := 1,case_count := 12}, Report),
-    ?assertMatch([_,#{suite := missing_SUITE,status := unresolved,cases := []}],
-                 maps:get(suites, Report)).
+    workspace(?ALL_SUITES, fun() ->
+        Mods = ["missing_SUITE","bad_SUITE","good_SUITE"],
+        Report = emulator_inventory:inventory("emulator.spec", Mods),
+        ?assertMatch(#{unresolved := 2,case_count := 1}, Report),
+        [#{suite := bad_SUITE,status := unresolved,reason := Bad,cases := []},
+         #{suite := good_SUITE,status := ok},
+         #{suite := missing_SUITE,status := unresolved,reason := Missing,cases := []}]
+            = maps:get(suites, Report),
+        ?assertNotEqual(nomatch, binary:match(Bad, <<"parse_errors">>)),
+        ?assertNotEqual(nomatch, binary:match(Missing, <<"source_error">>)),
+        ?assertMatch(#{unresolved := 2}, emulator_inventory:inventory("all", Mods)),
+        ?assertError({unlisted_suites,["bad_SUITE.erl"]},
+                     emulator_inventory:inventory("emulator.spec", ["good_SUITE"]))
+    end).
+
+invalid_spec_test() ->
+    workspace("{invalid.", fun() ->
+        ?assertError({invalid_spec,_},
+                     emulator_inventory:inventory("emulator.spec", ["good_SUITE"]))
+    end).
+
+missing_default_spec_test() ->
+    with_directory(fun(Dir) ->
+        {ok,Old} = file:get_cwd(),
+        ok = file:set_cwd(Dir),
+        try
+            ?assertError(missing_default_spec, emulator_inventory:inventory("all", ["a"]))
+        after ok = file:set_cwd(Old)
+        end
+    end).
+
+json_names_test() ->
+    Names = [true,false,null,'héllo'],
+    Encoded = emulator_inventory:encode(#{id => [example_SUITE,Names,null,1]}),
+    Expected = [atom_to_binary(N) || N <- Names],
+    ?assertEqual(#{<<"id">> => [<<"example_SUITE">>,Expected,<<"null">>,1]},
+                 json:decode(iolist_to_binary(Encoded))).
+
+wrong_directory_test() ->
+    workspace("{suites,\"other/emulator_test\",good_SUITE}.", fun() ->
+        ?assertError({unexpected_directories,_},
+                     emulator_inventory:inventory("emulator.spec", ["good_SUITE"]))
+    end).
+
+duplicate_selection_test() ->
+    Spec = "{merge_tests,false}.\n{suites,\"../emulator_test\",good_SUITE}.\n"
+           "{suites,\"../emulator_test\",good_SUITE}.\n",
+    workspace(Spec, fun() ->
+        ?assertError(duplicate_selection,
+                     emulator_inventory:inventory("emulator.spec", ["good_SUITE"]))
+    end).
+
+stale_skip_test() ->
+    Spec = "{suites,\"../emulator_test\",good_SUITE}.\n"
+           "{skip_cases,\"../emulator_test\",good_SUITE,[gone],\"old\"}.\n",
+    workspace(Spec, fun() ->
+        ?assertMatch(#{unresolved := 1,skipped_cases := 0,
+                       unmatched_skip_rules := [#{testcase := gone}]},
+                     emulator_inventory:inventory("emulator.spec", ["good_SUITE"]))
+    end).
+
+entry_point_test() ->
+    Args = ["emulator_node_container_SUITE.spec","node_container_SUITE"],
+    ?assertEqual(ok, emulator_inventory:main(Args)),
+    Halt = fun(Code) -> {exit,Code} end,
+    ?assertEqual({exit,1}, emulator_inventory:run(["unknown.spec","a"], Halt)),
+    workspace(?ALL_SUITES, fun() ->
+        ?assertEqual({exit,1}, emulator_inventory:run(["emulator.spec","bad_SUITE",
+                                                      "good_SUITE"], Halt))
+    end).
 
 %% Test the public process boundary too. Bad arguments must fail, whereas a
 %% missing suite must still leave usable JSON for the rest of the selection.
 cli_test_() ->
     {timeout,30,fun() ->
-        {0,Complete} = cli(["emulator.spec","beam_SUITE"]),
-        ?assertMatch(#{<<"case_count">> := 12, <<"unresolved">> := 0},
+        {0,Complete} = cli(["emulator_node_container_SUITE.spec","node_container_SUITE"]),
+        ?assertMatch(#{<<"case_count">> := 20, <<"unresolved">> := 0},
                      json:decode(Complete)),
-        {1,Partial} = cli(["emulator.spec","beam_SUITE","missing_SUITE"]),
-        ?assertMatch(#{<<"case_count">> := 12, <<"unresolved">> := 1},
+        Sources = [filename:rootname(F) || F <- filelib:wildcard("*_SUITE.erl")],
+        {1,Partial} = cli(["emulator.spec","missing_SUITE"|Sources]),
+        ?assertMatch(#{<<"case_count">> := Count, <<"unresolved">> := 1} when Count > 0,
                      json:decode(Partial)),
         {1,Diagnostic} = cli(["unknown.spec","beam_SUITE"]),
         ?assertNotEqual(nomatch, binary:match(Diagnostic, <<"unknown_spec">>))
@@ -228,7 +478,12 @@ collect(Port, Acc) ->
 
 invalid_input_test_() ->
     [?_assertError(duplicate_suite, emulator_inventory:inventory("emulator.spec", ["a","a"])),
-     ?_assertError({unknown_spec,"bad.spec"}, emulator_inventory:inventory("bad.spec", [])),
+     ?_assertError({invalid_variant,_}, emulator_inventory:inventory("emulator.spec",
+                                  ["a_no_opt_SUITE:b_SUITE:no_opt"])),
+     ?_assertError({invalid_module,_}, emulator_inventory:inventory("emulator.spec",
+                                  ["a_unknown_SUITE:a_SUITE:unknown"])),
+     ?_assertError(empty_manifest, emulator_inventory:inventory("emulator.spec", [])),
+     ?_assertError({unknown_spec,"bad.spec"}, emulator_inventory:inventory("bad.spec", ["a"])),
      ?_assertError({missing_or_cyclic_group,a}, fixture("[{group,a}]", "[]")),
      ?_assertError({missing_or_cyclic_group,a},
                    fixture("[{group,a}]", "[{a,[{group,b}]},{b,[{group,a}]}]")),
