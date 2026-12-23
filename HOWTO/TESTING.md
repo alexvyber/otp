@@ -149,6 +149,15 @@ every suite, but the compiled comparison omits `binary_SUITE` and
 `bitops_SUITE` because those modules use newer BIFs. This check measures
 the inventory tool. It does not measure emulator runtime coverage.
 
+Measure emulator tests with LLVM
+--------------------------------
+
+The [native coverage runner](../erts/emulator/test/native_coverage/README.md)
+builds an instrumented Linux JIT emulator, reads the inventory from the
+measured revision, and records per-test C/C++ function entries and
+branch outcomes. The first supported isolation unit is a single
+`beam_SUITE` case. Other cases get explicit dispositions in the index.
+
 Writing tests
 -------------
 
