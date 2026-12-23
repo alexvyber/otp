@@ -37,6 +37,9 @@ export type Case = {
   specs: [string, string[]][];
   functions?: number;
   outcomes?: number;
+  campaign?: string;
+  uniqueFunctions?: number;
+  uniqueOutcomes?: number;
 };
 export type Stats = {
   entries: number;
@@ -51,12 +54,15 @@ export type Report = Stats & {
   complete: number;
   owners: number;
   controls: number;
+  requiredControls: number;
+  isolated: number;
   statuses: Record<string, number>;
   cases: Case[];
   files: SourceFile[];
   build: {
     commit: string;
-    sha: string;
+    sha: string | null;
+    members?: Record<string, { sha: string; compiler: string; platform: string }>;
     runtime: { otp: string; erts: string; flavor: string };
     platform: string;
     compiler: string;
@@ -80,6 +86,7 @@ export type Point = {
 };
 export type Detail = Point & {
   idle: (number | null)[];
+  baselines: Record<string, (number | null)[]>;
   hits: { case: number; included: boolean; runs: (number | null)[] }[];
 };
 export type MatrixData = {
@@ -120,7 +127,8 @@ export function route(hash: string) {
 
 export function evidence(mode: Mode, report: Report) {
   if (!report.measured) return "No accepted test runs yet.";
-  if (mode === "filtered" && report.controls !== 2) return "Two successful idle controls are required.";
+  if (mode === "filtered" && report.controls !== report.requiredControls)
+    return "Each campaign needs two successful idle controls.";
   if (mode !== "raw" && !report.complete) return "No test has two successful attempts yet.";
   return "";
 }
@@ -157,9 +165,16 @@ export function nextGap(points: Point[], id: number, step: number) {
   }
 }
 
-export function rank(cases: Case[]) {
+export function unique(c: Case) {
+  return (c.uniqueFunctions ?? 0) + (c.uniqueOutcomes ?? 0);
+}
+
+export function rank(cases: Case[], solo = false) {
   return [...cases].sort(
-    (a, b) => (b.outcomes ?? -1) - (a.outcomes ?? -1) || nameOf(a).localeCompare(nameOf(b)),
+    (a, b) =>
+      (solo ? unique(b) - unique(a) : 0) ||
+      (b.outcomes ?? -1) - (a.outcomes ?? -1) ||
+      nameOf(a).localeCompare(nameOf(b)),
   );
 }
 

@@ -45,13 +45,15 @@ import {
   num,
   pct,
   rank,
+  unique,
+  type Point,
   route,
   views,
   type Comparison,
   type Mode,
   type Report,
 } from "./model";
-import { api, useData, Find, Locations, Pages, Wait, type Ctx } from "./ui";
+import { api, useData, useDelay, Find, Locations, Pages, Wait, type Ctx } from "./ui";
 import { Matrix } from "./matrix";
 import { Source } from "./source";
 import "@fontsource-variable/inter/index.css";
@@ -127,10 +129,14 @@ function App() {
                 <GitBranch size={13} />
                 {data.build.commit.slice(0, 10)}
               </span>
-              <span title={data.build.platform}>
-                {data.build.platform.split("-")[0]} ·{" "}
-                {data.build.platform.includes("x86_64") ? "x86-64" : data.build.platform}
-              </span>
+              {data.build.members ? (
+                <span>{Object.keys(data.build.members).length} campaigns</span>
+              ) : (
+                <span title={data.build.platform}>
+                  {data.build.platform.split("-")[0]} ·{" "}
+                  {data.build.platform.includes("x86_64") ? "x86-64" : data.build.platform}
+                </span>
+              )}
             </>
           )}
           <div className="readonly">
@@ -196,7 +202,7 @@ function App() {
                   ? "Observed at least once in either successful attempt."
                   : mode === "repeatable"
                     ? "Observed in both successful attempts of a test."
-                    : "Observed in both attempts and absent from both idle controls."}
+                    : "Observed in both attempts and absent from that campaign’s idle controls."}
               </p>
             </div>
             {page === "Overview" && (
@@ -206,7 +212,9 @@ function App() {
                 value={compare}
                 onChange={(e) => setCompare(e.target.value)}
               >
-                <option value="">{names.length < 2 ? "No second campaign" : "Compare with…"}</option>
+                <option value="">
+                  {names.length < 2 ? "No second campaign" : "Compare with…"}
+                </option>
                 {names
                   .filter((n) => n !== build)
                   .map((n) => (
@@ -222,8 +230,12 @@ function App() {
           ) : problem && !(page === "Tests" && mode === "raw") ? (
             <Wait error={problem} />
           ) : (
-            <div key={build + page + (page === "Source" || page === "Tests" ? "" : args.toString())}>
-              {page === "Overview" && <Overview {...ctx} previous={compare === build ? "" : compare} />}
+            <div
+              key={build + page + (page === "Source" || page === "Tests" ? "" : args.toString())}
+            >
+              {page === "Overview" && (
+                <Overview {...ctx} previous={compare === build ? "" : compare} />
+              )}
               {page === "Source" && <Source {...ctx} />}
               {page === "Tests" && <Tests {...ctx} />}
               {page === "Matrix" && <Matrix {...ctx} />}
@@ -239,7 +251,7 @@ function App() {
 function Track({ value, max }: { value: number; max: number }) {
   return (
     <div className="track">
-      <i style={{ width: pct(value, max) }} />
+      <i style={{ width: max ? pct(value, max) : "0%" }} />
     </div>
   );
 }
@@ -295,7 +307,13 @@ function Overview(ctx: Ctx & { previous: string }) {
   const files = [...d.files]
     .sort((a, b) => b.branches - b.outcomes - (a.branches - a.outcomes))
     .slice(0, 9);
-  const tests = rank(d.cases.filter((c) => c.outcomes !== undefined)).slice(0, 12);
+  const [solo, setSolo] = useState(true);
+  const tests = rank(
+    d.cases.filter((c) => c.outcomes !== undefined),
+    solo,
+  ).slice(0, 12);
+  const sameSuite = tests.every((t) => t.key[0] === tests[0].key[0]);
+  const score = (c: (typeof tests)[number]) => (solo ? unique(c) : c.outcomes!);
   return (
     <>
       {previous && <Compare {...ctx} />}
@@ -316,9 +334,9 @@ function Overview(ctx: Ctx & { previous: string }) {
         />
         <Meter
           tone="violet"
-          label="Test IDs measured"
-          value={d.measured}
-          max={d.cases.length}
+          label="Isolated tests complete"
+          value={d.complete}
+          max={d.isolated}
           go={() => go("Tests")}
         />
       </div>
@@ -332,6 +350,10 @@ function Overview(ctx: Ctx & { previous: string }) {
         </span>
         <span>{d.controls} idle controls</span>
         <span>{num(d.complete)} tests with both attempts</span>
+        <span>
+          {num(d.measured)} measured of {num(d.cases.length)} inventoried
+        </span>
+        <span>{num(d.solo)} sites unique to one test</span>
         <span>{num(d.owners)} implementation files</span>
       </div>
       <div className="overview">
@@ -365,52 +387,168 @@ function Overview(ctx: Ctx & { previous: string }) {
         </section>
         <section className="panel">
           <div className="section-title">
-            <h2>Outcomes by test</h2>
-            <button className="textlink" onClick={() => go("Tests")}>
+            <select
+              className="rank-select"
+              aria-label="Rank tests by"
+              value={solo ? "unique" : "outcomes"}
+              onChange={(e) => setSolo(e.target.value === "unique")}
+            >
+              <option value="unique">Unique hits per test</option>
+              <option value="outcomes">Outcomes by test</option>
+            </select>
+            <button
+              className="textlink"
+              onClick={() => go("Tests", { scope: solo ? "solo" : "all" })}
+            >
               Tests <ArrowRight size={14} />
             </button>
           </div>
           <div className="between captions">
-            <span>{tests.every((t) => t.key[0] === tests[0].key[0]) ? tests[0]?.key[0] : "Case"}</span>
-            <span>Distinct</span>
+            <span>{sameSuite ? tests[0]?.key[0] : "Case"}</span>
+            <span>{solo ? "Exclusive sites" : "Distinct"}</span>
           </div>
           {tests.map((c) => (
             <button
               className="ranking"
               key={c.id}
               title={nameOf(c)}
-              onClick={() => go("Tests", { case: c.id })}
+              onClick={() => go("Tests", { case: c.id, scope: solo ? "solo" : "all" })}
             >
-              <code>{c.key[2]}</code>
-              <Track value={c.outcomes!} max={tests[0].outcomes!} />
-              <b>{num(c.outcomes!)}</b>
+              <code>{sameSuite ? c.key[2] : nameOf(c)}</code>
+              <Track value={score(c)} max={score(tests[0])} />
+              <b>{num(score(c))}</b>
             </button>
           ))}
         </section>
       </div>
       <div className="foot">
         <Cpu size={15} />
-        {d.build.compiler} · {d.build.platform}
-        <code title={d.build.sha}>VM {d.build.sha.slice(0, 12)}</code>
+        {d.build.members ? (
+          <>
+            <b>Combined coverage</b>
+            {Object.entries(d.build.members).map(([name, info]) => (
+              <span key={name} title={info.compiler + " · " + info.platform}>
+                {name} · {num(d.cases.filter((c) => c.campaign === name && c.ok === 2).length)}{" "}
+                complete
+                <code title={info.sha}> · {info.sha.slice(0, 10)}</code>
+              </span>
+            ))}
+          </>
+        ) : (
+          <>
+            {d.build.compiler} · {d.build.platform}
+            <code title={d.build.sha!}>VM {d.build.sha!.slice(0, 12)}</code>
+          </>
+        )}
       </div>
     </>
   );
 }
 
+type Gap = Point & { missing: number; total: number; entryMissing: boolean };
+
+function RankedGaps({ ctx, kind }: { ctx: Ctx; kind: string }) {
+  const [offset, setOffset] = useState(0);
+  const [filter, setFilter] = useState("");
+  const q = useDelay(filter);
+  const { value, error } = useData<{ rows: Gap[]; total: number }>(
+    api("gaps", { ...ctx.base, kind, offset, q }),
+    ctx.refresh,
+  );
+  return (
+    <section className="panel">
+      <div className="section-title">
+        <h2>Functions by missing sites</h2>
+      </div>
+      <div className="filters">
+        <Find
+          label="Filter functions or files"
+          value={filter}
+          onChange={(v) => {
+            setFilter(v);
+            setOffset(0);
+          }}
+        />
+        <select
+          aria-label="Rank gaps by"
+          value={kind}
+          onChange={(e) => ctx.go("Gaps", { kind: e.target.value })}
+        >
+          <option value="all">All sites</option>
+          <option value="branch">Branch outcomes</option>
+          <option value="entry">Function entries</option>
+        </select>
+        <Pages step={40} total={value?.total ?? 0} offset={offset} move={setOffset} />
+      </div>
+      {!value ? (
+        <Wait error={error} />
+      ) : !value.total ? (
+        <Wait error="No matching gaps." />
+      ) : (
+        <>
+          <div className="gap-row captions">
+            <span>Rank</span>
+            <span>Native function</span>
+            <span>Missing fraction</span>
+            <span>Missing</span>
+          </div>
+          {value.rows.map((r, i) => (
+            <button
+              className="gap-row gap-item"
+              key={r.id}
+              onClick={() => ctx.go("Gaps", { kind, function: r.id, state: "gap" })}
+            >
+              <span>{num(offset + i + 1)}</span>
+              <span>
+                <code title={r.symbol}>{r.symbol}</code>
+                <small title={r.owner}>
+                  {basename(r.owner)}:{r.start}
+                  {r.entryMissing && " · No entry hit"}
+                </small>
+              </span>
+              <span className="progress">
+                <Track value={r.missing} max={r.total} />
+                {pct(r.missing, r.total)}
+              </span>
+              <b>
+                {num(r.missing)} / {num(r.total)}
+              </b>
+            </button>
+          ))}
+        </>
+      )}
+    </section>
+  );
+}
+
 function Gaps(ctx: Ctx) {
-  const [state, setState] = useState("gap");
+  const state = ctx.args.get("state") || "ranked";
+  const kind = ctx.args.get("kind") || "all";
+  const fn = ctx.args.get("function");
   const d = ctx.data;
   return (
     <>
       <div className="segment gap-switch">
-        <button aria-pressed={state === "gap"} onClick={() => setState("gap")}>
+        <button aria-pressed={state === "ranked"} onClick={() => ctx.go("Gaps", { kind })}>
+          Ranked gaps
+        </button>
+        <button aria-pressed={state === "gap"} onClick={() => ctx.go("Gaps", { state: "gap" })}>
           No matching test · {num(d.branches + d.entries - d.functions - d.outcomes)}
         </button>
-        <button aria-pressed={state === "solo"} onClick={() => setState("solo")}>
+        <button aria-pressed={state === "solo"} onClick={() => ctx.go("Gaps", { state: "solo" })}>
           One test · {num(d.solo)}
         </button>
       </div>
-      <Locations key={state} ctx={ctx} state={state} initial={ctx.args.get("kind") || "all"} />
+      {fn && (
+        <p className="focus-note">
+          Showing gaps in one function. Select a site to inspect its source.
+        </p>
+      )}
+      {state === "ranked" ? (
+        <RankedGaps ctx={ctx} kind={kind} />
+      ) : (
+        <Locations ctx={ctx} state={state} initial={kind} functionId={fn ?? undefined} />
+      )}
     </>
   );
 }
@@ -419,14 +557,31 @@ function Tests(ctx: Ctx) {
   const [q, setQ] = useState("");
   const [offset, setOffset] = useState(0);
   const cases = ctx.data.cases;
-  const ordered = useMemo(() => rank(cases), [cases]);
-  const list = ordered.filter((c) => (nameOf(c) + " " + c.kind).toLowerCase().includes(q.toLowerCase()));
+  const solo = ctx.args.get("scope") === "solo";
+  const ordered = useMemo(() => rank(cases, solo), [cases, solo]);
+  const list = ordered.filter((c) =>
+    (nameOf(c) + " " + c.kind).toLowerCase().includes(q.toLowerCase()),
+  );
   const selected = ctx.args.get("case");
   const c = selected === null ? ordered[0] : cases[Number(selected)];
   const ready = c && (ctx.base.mode === "raw" ? c.ok : c.ok === 2);
   return (
     <div className="split">
       <div className="panel inventory">
+        <div className="segment scope">
+          {["all", "solo"].map((scope) => (
+            <button
+              key={scope}
+              aria-pressed={solo === (scope === "solo")}
+              onClick={() => {
+                setOffset(0);
+                ctx.go("Tests", { scope, ...(c ? { case: c.id } : {}) });
+              }}
+            >
+              {scope === "solo" ? "Unique hits" : "All hits"}
+            </button>
+          ))}
+        </div>
         <Find
           label="Find a test or suite"
           value={q}
@@ -441,10 +596,13 @@ function Tests(ctx: Ctx) {
             <button
               key={test.id}
               aria-pressed={test === c}
-              onClick={() => ctx.go("Tests", { case: test.id })}
+              onClick={() => ctx.go("Tests", { case: test.id, scope: solo ? "solo" : "all" })}
             >
               <span>
                 {[test.key[0], ...test.key[1]].join(" / ")} · {test.ok}/2 accepted
+                {test.outcomes !== undefined && (
+                  <span className="solo-total"> · {num(unique(test))} unique</span>
+                )}
               </span>
               <code>
                 {test.key[2]}
@@ -468,6 +626,14 @@ function Tests(ctx: Ctx) {
                   ? "Missing second successful attempt"
                   : "No accepted measurements"}
             </p>
+            {!!ready && (
+              <div className="unique-count">
+                <b>{num(c.uniqueFunctions!)} unique functions</b>
+                <b>{num(c.uniqueOutcomes!)} unique branch outcomes</b>
+                <span>Only this test reaches these sites in this view.</span>
+              </div>
+            )}
+            {c.campaign && <p>Campaign · {c.campaign}</p>}
             <div className="attempts">
               {c.attempts.map(([i, status, ms], j) => (
                 <span key={j}>
@@ -483,7 +649,15 @@ function Tests(ctx: Ctx) {
               </code>
             ))}
           </section>
-          {!!ready && <Locations ctx={ctx} key={c.id} initial="all" state="all" test={c.id} />}
+          {!!ready && (
+            <Locations
+              ctx={ctx}
+              key={c.id + String(solo)}
+              initial="all"
+              state={solo ? "solo" : "all"}
+              test={c.id}
+            />
+          )}
         </div>
       )}
     </div>

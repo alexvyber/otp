@@ -71,6 +71,97 @@ def fixture(work):
     return path
 
 
+class UnionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.a = fixture(self.root / "a")
+        self.b = fixture(self.root / "b")
+        # A is complete only on a. The partial B on a is replaced by b.
+        self.change("""
+            DELETE FROM hits WHERE run<4;
+            DELETE FROM runs WHERE id<4;
+            UPDATE runs SET status='ok' WHERE id=5;
+            UPDATE hits SET count=1 WHERE run=5;
+            INSERT INTO hits VALUES(5,4,9);
+            INSERT INTO hits VALUES(5,1,1);
+            UPDATE points SET id=id+100;
+            UPDATE hits SET point=point+100;
+        """)
+        self.app = Explorer(self.root, ["both=a,b"])
+
+    def change(self, sql):
+        with closing(sqlite3.connect(self.b)) as db:
+            db.executescript(sql)
+
+    def api(self, endpoint="report", **args):
+        return self.app.api(endpoint, dict(build="both", **args))
+
+    def test_complete_union_against_sql(self):
+        from test_campaign import check_complete_union
+        check_complete_union(self, [self.a, self.b])
+
+    def test_merge_and_unique(self):
+        self.assertEqual(self.app.api("campaigns", {}), ["both", "a", "b"])
+        report = self.api()
+        self.assertIs(report, self.api())
+        self.assertRaises(KeyError, self.api, mode="unknown")
+        self.assertEqual([report[k] for k in ("entries", "branches", "outcomes", "solo",
+                         "complete", "measured", "controls", "requiredControls", "isolated")],
+                         [1, 4, 4, 4, 2, 2, 4, 4, 2])
+        self.assertEqual(report["statuses"], {"ok": 8, "failed": 1})
+        a, b, c = report["cases"]
+        self.assertEqual([a["campaign"], b["campaign"], c["campaign"]], ["a", "b", None])
+        self.assertEqual([a["uniqueFunctions"], a["uniqueOutcomes"], b["uniqueOutcomes"]], [0,2,2])
+        self.assertNotIn("uniqueFunctions", c)
+        self.assertEqual(self.api("locations", case=1, state="solo")["total"], 2)
+        self.assertEqual(self.api("matrix")["columns"][0]["hits"], [2,2])
+        self.assertEqual(self.api("detail", point=4)[1]["hits"][1]["runs"], [6,9])
+        self.assertEqual(self.api("compare", previous="a")["gained"], 1)
+        self.assertIn("demo", self.api("source", file=FILE)["text"])
+        self.assertRaises(KeyError, self.api, "source", file="../outside")
+        self.assertEqual(self.api(mode="repeatable")["outcomes"], 2)
+        self.assertEqual(self.api(mode="filtered")["outcomes"], 2)
+        self.change("INSERT INTO hits VALUES(6,104,1)")
+        detail = self.api("detail", point=4, mode="filtered")[1]
+        self.assertEqual(detail["baselines"], {"a": [0,0], "b": [1,0]})
+        self.assertEqual(detail["tests"], 0)
+        self.assertEqual(self.api(mode="filtered")["outcomes"], 1)
+        self.change("UPDATE runs SET status='failed' WHERE id=6")
+        self.assertEqual(self.api(mode="filtered")["outcomes"], 0)
+
+    def test_distinct_build_sites(self):
+        self.change("UPDATE points SET expansion=2 WHERE id IN (104,105)")
+        self.assertEqual(self.api()["branches"], 6)
+        self.assertEqual(self.api("detail", point=4)[1]["hits"][1]["runs"], [None,None])
+        new = self.api("locations", case=1, kind="false")["rows"][0]
+        self.assertEqual(new["expansion"], 2)
+        self.assertEqual(self.api("detail", point=new["id"])[1]["hits"][0]["runs"], [None,None])
+
+    def test_incompatible_inputs(self):
+        for spec in ["none", "=a,b", "a=a,b", "both=a,a", "both=b,"]:
+            self.assertRaises(ValueError, Explorer, self.root, [spec])
+        self.change("UPDATE runs SET status='failed' WHERE id=5")
+        self.assertRaisesRegex(ValueError, "Overlapping", self.api)
+        self.change("UPDATE runs SET status='ok' WHERE id=5;"
+                    "UPDATE build SET manifest=replace(manifest,'456','789')")
+        self.assertRaisesRegex(ValueError, "Overlapping", self.api)
+        self.change("UPDATE build SET manifest=replace(manifest,'789','456');"
+                    "UPDATE cases SET disposition='review'")
+        self.assertRaisesRegex(ValueError, "plans", self.api)
+        self.change("UPDATE points SET expansion=0")
+        self.assertRaisesRegex(ValueError, "Duplicate", self.api)
+        self.change("UPDATE build SET manifest=replace(manifest,'123','1234')")
+        self.assertRaisesRegex(ValueError, "Incompatible", self.api)
+
+    def test_duplicate_complete(self):
+        self.change("INSERT INTO runs(id,test,attempt,status) SELECT 8,id,1,'ok' FROM cases "
+                    "ORDER BY id LIMIT 1;"
+                    "INSERT INTO runs(id,test,attempt,status) SELECT 9,test,2,'ok' FROM runs WHERE id=8")
+        self.assertRaisesRegex(ValueError, "Overlapping", self.api)
+
+
 class ExplorerTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -152,6 +243,24 @@ class ExplorerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.api("locations", offset="-1")
 
+    def test_gap_ranking(self):
+        self.edit("""
+            INSERT INTO points SELECT 11,owner,'missed',8,1,9,2,ordinal,side,source,
+              line,col,last_line,last_col,file_id,expansion FROM points WHERE id=1;
+            INSERT INTO points SELECT 12,owner,'missed',8,1,9,2,ordinal,side,source,
+              line,col,last_line,last_col,file_id,expansion FROM points WHERE id=2;
+        """)
+        gaps = self.api("gaps")
+        self.assertEqual([(r["symbol"], r["missing"], r["total"], r["entryMissing"])
+                          for r in gaps["rows"]], [("missed",2,2,True), ("demo",1,5,False)])
+        self.assertEqual(self.api("gaps", kind="entry")["total"], 1)
+        self.assertEqual(self.api("gaps", q="MISSED", kind="branch")["rows"][0]["id"], 12)
+        self.assertEqual(self.api("gaps", offset=1)["rows"][0]["id"], 5)
+        self.assertEqual(self.api("gaps", mode="filtered")["rows"][0]["symbol"], "demo")
+        self.assertEqual(self.api("locations", function=12, state="gap")["total"], 2)
+        self.assertEqual(self.api("locations", function=1, state="gap")["total"], 1)
+        self.assertRaises(ValueError, self.api, "gaps", offset=-1)
+
     def test_bounded_pages(self):
         self.edit("""
             WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i+1 FROM n WHERE i<65)
@@ -162,6 +271,10 @@ class ExplorerTests(unittest.TestCase):
         second = self.api("locations", offset="40")
         self.assertEqual((first["total"], len(first["rows"]), len(second["rows"])), (61, 40, 21))
         self.assertEqual(len({p["id"] for p in first["rows"]+second["rows"]}), 61)
+        ranked = self.api("gaps", kind="entry")
+        self.assertEqual((ranked["total"], len(ranked["rows"])), (56, 40))
+        next_page = self.api("gaps", kind="entry", offset=40)
+        self.assertEqual(len({r["id"] for r in ranked["rows"] + next_page["rows"]}), 56)
         self.assertEqual(len(self.api("matrix", metric="entry")["columns"]), 10)
         self.assertEqual(len(self.api("matrix", metric="entry", offset="50")["columns"]), 7)
 

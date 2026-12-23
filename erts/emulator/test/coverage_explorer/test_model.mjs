@@ -56,7 +56,9 @@ test("Preserve measured zero, missing attempts, and zero denominators", () => {
 
 test("Parse links with punctuation and safely default unknown routes or modes", () => {
   assert.equal(link("Overview"), "#overview?");
-  const { page, mode, args } = route(link("Source", { file: "a ?&b.h", point: 3, mode: "filtered" }));
+  const { page, mode, args } = route(
+    link("Source", { file: "a ?&b.h", point: 3, mode: "filtered" }),
+  );
   assert.equal(page, "Source");
   assert.equal(mode, "filtered");
   assert.equal(args.get("file"), "a ?&b.h");
@@ -66,7 +68,12 @@ test("Parse links with punctuation and safely default unknown routes or modes", 
 });
 
 test("Gate views by the evidence needed", () => {
-  const data = { measured: 1, complete: 0, controls: 1 };
+  const data = { measured: 1, complete: 0, controls: 1, requiredControls: 2 };
+  assert.match(evidence("filtered", { ...data, requiredControls: 6, controls: 4 }), /idle/);
+  assert.equal(
+    evidence("filtered", { ...data, requiredControls: 6, controls: 6, complete: 2 }),
+    "",
+  );
   assert.match(evidence("raw", { measured: 0 }), /accepted/);
   assert.equal(evidence("raw", data), "");
   assert.match(evidence("repeatable", data), /two successful/);
@@ -107,6 +114,10 @@ test("Rank by distinct outcomes and full Common Test identity, unmeasured last",
   assert.equal(nameOf(a), "suite:g:case #2");
   assert.deepEqual(rank(cases), [b, a, d, c]);
   assert.equal(cases[0], a);
+  const x = { ...a, outcomes: 20, uniqueFunctions: 0, uniqueOutcomes: 1 };
+  const y = { ...b, outcomes: 1, uniqueFunctions: 2, uniqueOutcomes: 0 };
+  assert.deepEqual(rank([x, y, c], true), [y, x, c]);
+  assert.deepEqual(rank([x, y, c]), [x, y, c]);
 });
 
 test("Scale matrix cells by reachable fraction", () => {

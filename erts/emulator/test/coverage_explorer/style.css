@@ -563,6 +563,11 @@ main {
   font-size: 11px;
   margin-bottom: 3px;
 }
+.test-list button .solo-total {
+  display: inline-block;
+  margin-bottom: 0;
+  white-space: pre;
+}
 .test-list button[aria-pressed="true"],
 .hit-grid[aria-current] {
   background: var(--tint);
@@ -946,5 +951,82 @@ main {
   }
   .source-tools form {
     margin-right: auto;
+  }
+}
+.rank-select {
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 630;
+  border: none;
+  padding: 0;
+}
+.scope {
+  margin: 0 14px 12px;
+  width: calc(100% - 28px);
+}
+.scope button {
+  flex: 1;
+  padding-inline: 5px;
+}
+.unique-count {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  color: var(--teal);
+  margin: 10px 0;
+  font-size: 12px;
+}
+.unique-count span,
+.gap-row small {
+  color: var(--muted);
+}
+.gap-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 44px minmax(0, 2fr) minmax(0, 1fr) 92px;
+  text-align: left;
+  gap: 14px;
+  width: 100%;
+  padding: 10px 18px;
+}
+.gap-row > :last-child {
+  text-align: right;
+}
+.gap-item {
+  --fill: #d27545;
+  border-bottom: 1px solid #edf1f5;
+  font-size: 12px;
+}
+.gap-item:hover {
+  background: #f7fafc;
+}
+.gap-item > :first-child {
+  color: var(--muted);
+}
+.gap-item code,
+.gap-item small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gap-item small {
+  margin-top: 4px;
+  font-size: 11px;
+}
+.focus-note {
+  margin-bottom: 12px;
+}
+.hit-grid.idle > span:first-child {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 720px) {
+  .gap-row {
+    grid-template-columns: 30px minmax(0, 1fr) 82px;
+    padding-inline: 10px;
+    gap: 6px;
+  }
+  .gap-row > :nth-child(3) {
+    display: none;
   }
 }

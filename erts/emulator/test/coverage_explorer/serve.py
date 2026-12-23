@@ -31,8 +31,8 @@ from urllib.parse import parse_qsl, urlsplit
 from explorer import Explorer
 
 
-def server(root, port, assets):
-    app = Explorer(root)
+def server(root, port, assets, combine=()):
+    app = Explorer(root, combine)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -75,11 +75,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--combine", action="append", default=[], metavar="NAME=A,B[,C]",
+                        help="Show a union of compatible campaigns, in addition to each input")
     options = parser.parse_args()
     assets = Path(__file__).resolve().parent / "dist"
     if not (assets / "index.html").is_file():
         parser.error("Build the explorer with npm run build first")
-    with server(options.root, options.port, assets) as httpd:
+    with server(options.root, options.port, assets, options.combine) as httpd:
         print(f"Coverage explorer on http://127.0.0.1:{httpd.server_port}", flush=True)
         httpd.serve_forever()
 

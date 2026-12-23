@@ -24,7 +24,10 @@ import { ArrowLeft, ArrowRight, Search, X } from "lucide-react";
 import { basename, num, type Mode, type Page, type Params, type Point, type Report } from "./model";
 
 export const api = (name: string, params: Params) =>
-  "/api/" + name + "?" + new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]));
+  "/api/" +
+  name +
+  "?" +
+  new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]));
 
 export function useData<T>(url: string, refresh = 0) {
   const [state, set] = useState<{ url: string; value?: T; error?: string }>({ url: "" });
@@ -126,7 +129,9 @@ export function Pages({
 }
 export function badge(p: Point) {
   return (
-    <span className={"badge " + (!p.tests ? "zero" : p.tests === 1 ? "one" : "many")}>{p.side}</span>
+    <span className={"badge " + (!p.tests ? "zero" : p.tests === 1 ? "one" : "many")}>
+      {p.side}
+    </span>
   );
 }
 export function useDelay(value: string) {
@@ -141,12 +146,14 @@ export function Locations({
   ctx,
   test,
   initial,
+  functionId,
   state,
   onSelect,
 }: {
   ctx: Ctx;
   test?: number;
   initial: string;
+  functionId?: string;
   state: string;
   onSelect?: (p: Point) => void;
 }) {
@@ -162,6 +169,7 @@ export function Locations({
       offset,
       q: query,
       ...(test === undefined ? {} : { case: test }),
+      ...(functionId ? { function: functionId } : {}),
     }),
     ctx.refresh,
   );
@@ -208,6 +216,16 @@ export function Locations({
             <button
               className="site-grid site-row"
               key={p.id}
+              title={
+                p.symbol +
+                " · " +
+                p.owner +
+                ":" +
+                p.start +
+                " · Site #" +
+                p.id +
+                (p.side === "entry" ? "" : " · Branch " + p.ordinal + " · Expansion " + p.expansion)
+              }
               onClick={
                 onSelect
                   ? () => onSelect(p)
@@ -219,7 +237,7 @@ export function Locations({
                       })
               }
             >
-              <code title={p.symbol}>{p.symbol}</code>
+              <code>{p.symbol}</code>
               <code title={p.source}>
                 {basename(p.source)}:{p.line}:{p.col}
               </code>
