@@ -29,6 +29,7 @@ import subprocess
 from .build import digest, environment
 
 VM_ARGS = ["+S", "2:2", "+A", "1", "-start_epmd", "false", "-noshell", "-noinput"]
+TIMETRAPS = {"binary_SUITE:bad_terms": 2}
 SCOPE = tuple("erts/emulator/" + name + "/" for name in ("beam", "drivers", "nifs", "sys"))
 
 
@@ -66,7 +67,7 @@ def verify_log(text, suite, case, framework=False):
             raise ValueError("Bad CT count for " + field)
 
 
-def verify(folder, suite, case, pid, runtime, framework=False):
+def verify(folder, suite, case, pid, runtime, framework=False, label=None):
     result = json.loads((folder / "result.json").read_text())
     counts = result.pop("counts")
     if result != dict(runtime, pid=pid):
@@ -80,7 +81,7 @@ def verify(folder, suite, case, pid, runtime, framework=False):
             dict(phase=p, suite=suite, testcase=case, groups=[]) for p in ("start", "finish")]:
         raise ValueError("Unexpected CT events")
     log, = folder.glob("ct_run.*/*.logs/run.*/suite.log")
-    verify_log(log.read_text(), suite, case, framework)
+    verify_log(log.read_text(), suite, label or case, framework)
     raw, = folder.glob("*.profraw")
     if raw.name != f"{pid}.profraw" or not raw.stat().st_size:
         raise ValueError("Empty or foreign profile")
@@ -143,9 +144,11 @@ def measure(work, manifest, ebin, folder, suite, case, timeout):
     binary = tree / manifest["binary"]
     env = dict(environment(folder), ROOTDIR=str(tree), BINDIR=str(binary.parent),
                PROGNAME="erl", EMU="beam", LLVM_PROFILE_FILE=str(folder / "%p.profraw"))
+    selector = f"{suite}:{case}"
+    multiplier = manifest.get("timetraps", {}).get(selector, 1)
     pid = launch([binary.parent / "erlexec", *VM_ARGS, "-pa", ebin, "-eval",
                   "ok=apply(native_coverage_cth,run,init:get_plain_arguments()),halt().",
-                  "-extra", ebin, folder, suite, case], folder, env, timeout)
+                  "-extra", ebin, folder, suite, case, str(multiplier)], folder, env, timeout)
     raw = verify(folder, suite, case, pid, manifest["runtime"],
-                 suite in manifest.get("framework", []))
+                 suite in manifest.get("framework", []), manifest.get("labels", {}).get(selector))
     return pid, digest(raw), export(raw, binary, tree, manifest["elf_id"])

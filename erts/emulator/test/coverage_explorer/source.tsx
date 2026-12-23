@@ -43,6 +43,8 @@ function Inspector({
   const p = v?.find((p) => p.id === active.id);
   const selected = ctx.args.get("case");
   const pinned = selected === null ? undefined : ctx.data.cases[Number(selected)];
+  const baseline = (d: Detail) =>
+    pinned?.campaign ? (d.baselines[pinned.campaign] ?? [null, null]) : d.idle;
   return (
     <section className="panel inspector">
       <div className="inspector-head">
@@ -85,6 +87,7 @@ function Inspector({
           {pinned?.ok ? (
             <div className="pair">
               <b>{nameOf(pinned)}</b>
+              {pinned.campaign && <p>{pinned.campaign}</p>}
               <table aria-label="Raw counts by outcome">
                 <thead>
                   <tr>
@@ -109,7 +112,7 @@ function Inspector({
                     <tr key={i}>
                       <td>Idle {i + 1}</td>
                       {v!.map((d) => (
-                        <td key={d.id}>{count(d.idle[i])}</td>
+                        <td key={d.id}>{count(baseline(d)[i])}</td>
                       ))}
                     </tr>
                   ))}
@@ -122,12 +125,16 @@ function Inspector({
             <span>Run 1</span>
             <span>Run 2</span>
           </div>
-          <div className="hit-grid idle">
-            <span>Idle controls</span>
-            {p.idle.map((n, i) => (
-              <span key={i}>{count(n)}</span>
-            ))}
-          </div>
+          {Object.entries(ctx.data.build.members ? p.baselines : { controls: p.idle }).map(
+            ([name, runs]) => (
+              <div className="hit-grid idle" key={name}>
+                <span>Idle {name}</span>
+                {runs.map((n, i) => (
+                  <span key={i}>{count(n)}</span>
+                ))}
+              </div>
+            ),
+          )}
           <div className="hit-list">
             {[...p.hits]
               .sort((a, b) => Number(b.included) - Number(a.included))
@@ -147,7 +154,7 @@ function Inspector({
                       ) : (
                         <span className="placeholder" />
                       )}
-                      {c.key[2]}
+                      {ctx.data.build.members ? nameOf(c) : c.key[2]}
                     </code>
                     {h.runs.map((n, i) => (
                       <span key={i}>{count(n)}</span>
@@ -157,7 +164,7 @@ function Inspector({
               })}
           </div>
           <p className="key">
-            <Check size={13} /> Matches this mode · — missing run
+            <Check size={13} /> Matches this mode · — missing run or absent site
           </p>
         </>
       )}
@@ -254,7 +261,12 @@ export function Source(ctx: Ctx) {
             <ArrowRight size={14} />
           </button>
         </form>
-        <button disabled={!active} className="square" aria-label="Previous gap" onClick={() => move(-1)}>
+        <button
+          disabled={!active}
+          className="square"
+          aria-label="Previous gap"
+          onClick={() => move(-1)}
+        >
           <ArrowUp size={15} />
         </button>
         <button disabled={!active} className="square" aria-label="Next gap" onClick={() => move(1)}>

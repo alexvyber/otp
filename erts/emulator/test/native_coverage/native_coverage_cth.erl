@@ -19,9 +19,9 @@
 %% %CopyrightEnd%
 %% Record what Common Test actually ran independently of the selector.
 -module(native_coverage_cth).
--export([run/4, id/1, init/2, pre_init_per_testcase/4, post_end_per_testcase/5]).
+-export([run/5, id/1, init/2, pre_init_per_testcase/4, post_end_per_testcase/5]).
 
-run(Dir, Log, Suite, Name) ->
+run(Dir, Log, Suite, Name, Multiplier) ->
     %% One trusted inventory selector per fresh VM. Reuse an instrumented
     %% module during the hook self-test instead of replacing its cover code.
     Module = list_to_atom(Suite),
@@ -29,6 +29,7 @@ run(Dir, Log, Suite, Name) ->
     {Ok,Failed,{User,Auto}} =
         ct:run_test([{dir,Dir}, {suite,Module},
                      {testcase,list_to_existing_atom(Name)}, {logdir,Log},
+                     {multiply_timetraps,list_to_integer(Multiplier)},
                      {auto_compile,false}, {enable_builtin_hooks,false},
                      {ct_hooks,[{?MODULE,filename:join(Log, "events.jsonl")}]}]),
     Result = #{pid => list_to_integer(os:getpid()),

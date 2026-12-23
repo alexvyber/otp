@@ -112,9 +112,9 @@ Supply that digest to both workers as `PLAN_SHA256`.
 
 ```sh
 # On the first host
-make coverage-run ALL=1 SHARD=1/2 PLAN_SHA256="$digest" JOBS=4 TIMEOUT=360 RETRIES=1
+make coverage-run ALL=1 SHARD=1/2 PLAN_SHA256="$digest" JOBS=4 TIMEOUT=600 RETRIES=1
 # On the second host
-make coverage-run ALL=1 SHARD=2/2 PLAN_SHA256="$digest" JOBS=6 TIMEOUT=360 RETRIES=1
+make coverage-run ALL=1 SHARD=2/2 PLAN_SHA256="$digest" JOBS=6 TIMEOUT=600 RETRIES=1
 ```
 
 `SHARD=i/n` selects every nth sorted eligible ID starting at the one-based
@@ -132,11 +132,35 @@ suite callbacks. The coordinator bounds outstanding LLVM results by
 `JOBS` so completed profiles cannot accumulate across the whole queue.
 
 Use `JOBS` for concurrent workers (default 1), `TIMEOUT` for the VM
-deadline in seconds (default 180), and `RETRIES` for additional rounds
+deadline in seconds (default 180, or 600 for `binary_SUITE:bad_terms`), and `RETRIES` for additional rounds
 of incomplete attempts (default 0). The coordinator holds an exclusive
 lock. Repeat the same command to resume. Successful attempts are reused.
 Failures, skips, timeouts and interruptions remain in `runs` and contribute no hits.
 The command fails if requested measurements remain incomplete.
+
+### Rechecking incomplete cases
+
+Use a fresh campaign with the same instrumented VM and boot files when
+the engine has changed. Leave earlier evidence intact. Run the selectors
+in the new campaign. They share its two idle controls.
+
+```sh
+make coverage-run TEST=binary_SUITE:bad_terms
+make coverage-run TEST=module_info_SUITE:info
+make coverage-run TEST=prim_eval_SUITE:ERL-365
+```
+
+The runner doubles the four-minute Common Test timetrap only for
+`binary_SUITE:bad_terms`. An explicit `TIMEOUT` still limits the whole VM.
+The compiler retains options for `module_info_SUITE`, which inspects its
+own compile metadata. Other inputs keep deterministic compilation.
+The scanner derives quoted log labels from exported Erlang atoms with
+the same `~tw` format as Common Test. Hook events still require the
+original unquoted name. The manifest records these settings and the
+hashes of the compiled inputs.
+
+See the [combined explorer](../coverage_explorer/README.md#combined-coverage)
+to view new complete pairs alongside the original shards.
 
 ## Query the index
 

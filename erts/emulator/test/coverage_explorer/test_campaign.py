@@ -17,15 +17,17 @@
 # limitations under the License.
 #
 # %CopyrightEnd%
-"""Cross-check an existing, quiescent PR #2 campaign using its SQL views."""
+"""Cross-check quiescent campaign data against the underlying SQL rows."""
 
+from collections import Counter
 from contextlib import closing
+from dataclasses import astuple
 import os
 from pathlib import Path
 import sqlite3
 import unittest
 
-from explorer import Campaign, MODES
+from explorer import Campaign, Combined, MODES
 
 
 @unittest.skipUnless(os.environ.get("CAMPAIGN"), "set CAMPAIGN to a completed WORK directory")
@@ -75,3 +77,78 @@ class CampaignTests(unittest.TestCase):
             n = len(self.c.source(name).splitlines())
             for p in points:
                 self.assertTrue(1 <= p.line <= p.last <= n, (name, p))
+
+
+def check_complete_union(test, paths):
+    """Independently transpose positive SQL rows into two test bitsets per site."""
+    members = {}
+    owners = {}
+    expected = {mode: {} for mode in MODES}
+    for path in paths:
+        name = path.parent.name
+        members[name] = Campaign(path)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            keys = [k for k, in db.execute(
+                "SELECT id FROM cases WHERE disposition='isolated' ORDER BY id")]
+            runs = {}
+            rows = db.execute("SELECT test,attempt,id FROM runs WHERE status='ok'")
+            for key, attempt, run in rows:
+                runs.setdefault(key, {})[attempt] = run
+            valid = {}
+            for key, pair in runs.items():
+                if set(pair) != {1, 2}:
+                    continue
+                if key is not None:
+                    test.assertNotIn(key, owners)
+                    owners[key] = name
+                bit = 0 if key is None else 1 << keys.index(key)
+                for attempt, run in pair.items():
+                    valid[run] = (attempt - 1, bit)
+
+            # Use SQL column identities directly, independent of Point.identity,
+            # the display ID allocation and the explorer's per-test unions.
+            sites = {r[0]: r[1:] for r in db.execute("SELECT * FROM points")}
+            pair_masks = {point: [0, 0] for point in sites}
+            idle = set()
+            for run, point in db.execute("SELECT run,point FROM hits WHERE count>0"):
+                if run in valid:
+                    slot, bit = valid[run]
+                    if bit:
+                        pair_masks[point][slot] |= bit
+                    else:
+                        idle.add(point)
+            for point, (a, b) in pair_masks.items():
+                for mode, mask in (("raw", a | b), ("repeatable", a & b),
+                                   ("filtered", 0 if point in idle else a & b)):
+                    table = expected[mode]
+                    site = sites[point]
+                    table[site] = table.get(site, 0) | mask
+
+    test.assertEqual(set(keys), set(owners))
+    combined = Combined(members)
+    test.assertEqual(combined.controls, 2 * len(paths))
+    test.assertEqual(len(combined.measured), len(keys))
+    for mode in MODES:
+        view = combined.views[mode]
+        test.assertEqual(len(combined.points), len(expected[mode]))
+        solo = Counter()
+        for point, p in combined.points.items():
+            mask = expected[mode][astuple(p)[1:]]
+            test.assertEqual(mask, view.masks[point], (mode, point))
+            if mask.bit_count() == 1:
+                field = "uniqueFunctions" if p.side == "entry" else "uniqueOutcomes"
+                solo[mask.bit_length() - 1, field] += 1
+        for bit, key in enumerate(keys):
+            case = view.report["cases"][combined.keys[key]]
+            test.assertEqual(case["campaign"], owners[key])
+            test.assertEqual(case["ok"], 2)
+            for field in ("uniqueFunctions", "uniqueOutcomes"):
+                test.assertEqual(case[field], solo[bit, field], (mode, key, field))
+
+
+@unittest.skipUnless(os.environ.get("CAMPAIGN_SET"), "set CAMPAIGN_SET to completed shards")
+class CombinedTests(unittest.TestCase):
+    def test_complete_union(self):
+        paths = [Path(p).resolve() / "index.sqlite"
+                 for p in os.environ["CAMPAIGN_SET"].split(os.pathsep)]
+        check_complete_union(self, paths)
