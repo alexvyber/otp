@@ -59,6 +59,96 @@ of the places where you can expect to find tests:
 * $ERL_TOP/erts/emulator/test/
 * $ERL_TOP/erts/epmd/test/
 
+Inventory the emulator tests
+----------------------------
+
+From the top of a trusted source tree, run GNU Make with an installed
+Erlang/OTP on your path. These targets work before configuring OTP. They
+use `escript`, Common Test, the standard library `json` module, and the
+headers used by the suites, including EUnit and Syntax Tools.
+
+```bash
+make -s -C erts/emulator/test inventory > emulator.json
+make -s -C erts/emulator/test inventory INVENTORY_SPEC=emulator_bench.spec
+make -s -C erts/emulator/test inventory INVENTORY_SPEC=all > all-emulator.json
+make -s -C erts/emulator/test inventory-test
+```
+
+`inventory` prints one JSON document for `emulator.spec` by default.
+Use `INVENTORY_SPEC` to select another `emulator*.spec` file from the same
+directory. For example, the benchmark spec explicitly selects groups
+that a suite may omit from `all/0`. The legacy `.spec.win` format is
+outside the scope of this tool.
+
+The inventory reads the Makefile module lists, including generated
+variants, and preprocesses the original sources. It evaluates discovery
+expressions in `all/0`, `groups/0` and their helpers. It does not load the
+suites, invoke setup or teardown, or run test cases.
+
+In schema 1, each item in `suites` names its source, variant, exported
+setup and teardown callbacks, discovery status and ordered `cases`.
+A case ID is an array containing the suite module, outermost-to-innermost
+group names, testcase name and one-based occurrence within that path.
+For example, one test in `port_trace_SUITE` has two distinct IDs.
+
+```json
+[
+  ["port_trace_SUITE", ["legacy_pre_post"], "port_specs", 1],
+  ["port_trace_SUITE", ["dynamic_pre_post"], "port_specs", 1]
+]
+```
+
+`order` is the declaration order within the selected suite. Group entries
+record serial, parallel or sequence execution and the original properties.
+A group with `{repeat,50}` has a single set of case rows with a repeat
+property of 50. `case_count` includes cases with explicit spec skips.
+`skipped_cases` counts these rows once each. Their `skip_reasons` come
+from the top-level `skip_rules`.
+
+### Finding cases outside the default plan
+
+`INVENTORY_SPEC=all` includes each modern spec's plan in `reports`.
+The combined `case_index` lists each distinct ID once with the names of
+the specs that select it. Its length is the combined `case_count`.
+Look up the individual plans for order and skip reasons. For instance,
+the smoke spec selects `float_SUITE:cmp_integer` directly, while the
+default plan runs it under the `comparison` group.
+
+When all plans resolve, `unselected` lists two sets for each module.
+
+* `group_cases` contains IDs from declared groups that no spec reaches,
+  even as a subgroup. For example, `port_bif_SUITE` declares a
+  `command_e` group but omits it from `all/0`.
+* `other_exports` lists remaining exported one-argument functions after
+  accounting for cases and suite callbacks. These include helpers and
+  potential test cases that need manual review.
+
+Neither set contributes to `case_count`. This command only reports
+what it finds. It leaves suite declarations and test selections unchanged.
+
+This is a plan for the host and preprocessor environment used for discovery.
+Runtime hooks, setup, randomization and conditions can change what runs.
+Unsupported helpers or group forms and missing dependencies produce an
+`unresolved` suite with a reason. The `unresolved` count includes these
+suites and `unmatched_skip_rules` that apply to no selected case, summed
+across plans in combined mode. Either condition causes a nonzero exit.
+Invalid inputs, including an unlisted suite file in an all-suites scan,
+can fail before a report is available. Always check the exit status.
+
+### Verifying the inventory
+
+`inventory-test` uses EUnit and Erlang `cover` in a separate VM. It
+fails if any executable line, function or function clause of
+`emulator_inventory` goes uncovered. It also checks the Makefile lists
+against the suite files, compiles suites and generated variants, and
+compares the plans to compiled discovery callbacks and Common Test group
+expansion. Temporary variant sources are removed after compilation.
+
+Use OTP 30 for a full comparison. With OTP 29, the inventory still scans
+every suite, but the compiled comparison omits `binary_SUITE` and
+`bitops_SUITE` because those modules use newer BIFs. This check measures
+the inventory tool. It does not measure emulator runtime coverage.
+
 Writing tests
 -------------
 
