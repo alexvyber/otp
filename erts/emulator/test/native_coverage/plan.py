@@ -17,12 +17,14 @@
 # limitations under the License.
 #
 # %CopyrightEnd%
-"""Join the inventory to a measured build without inferring case independence."""
+"""Join the inventory and the measured build to a case isolation plan."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import subprocess
 
+from . import isolation
 from .build import HERE, TEST, digest, environment
 from .profiles import VM_ARGS, llvm
 
@@ -85,6 +87,71 @@ def verify_build(work, manifest):
                    check=True)
 
 
+OPTIONS = {
+    "original": [],
+    "no_opt": ["+no_copt", "+no_postopt", "+no_ssa_opt", "+no_bsm_opt"],
+    "stripped_types": ["+strip_types"],
+}
+
+
+def sources(report, target, ebin, selected):
+    """Reproduce the two emulator Makefile variants without editing the tree."""
+    suites = {}
+    for spec in report["reports"]:
+        for s in spec["suites"]:
+            name, source, kind = s["suite"], s["source"], s["variant"]
+            if name not in selected:
+                continue
+            expected = source[:-10] + ("" if kind == "original" else "_" + kind) + "_SUITE"
+            if (not re.fullmatch(r"[a-zA-Z0-9_]+_SUITE\.erl", source) or
+                    name != expected or suites.setdefault(name, (source, kind)) != (source, kind)):
+                raise ValueError("Invalid suite source")
+    if set(suites) != selected:
+        raise ValueError("Missing selected suite")
+    generated = ebin / "variants"
+    generated.mkdir()
+    files = {k: [] for k in OPTIONS}
+    for name, (source, kind) in sorted(suites.items()):
+        src = target / source
+        if kind != "original":
+            text = src.read_bytes()
+            old = f"-module({src.stem}).".encode()
+            if text.count(old) != 1:
+                raise ValueError("Missing variant module declaration")
+            src = generated / (name + ".erl")
+            src.write_bytes(text.replace(old, f"-module({name}).".encode()))
+        files[kind].append(src)
+        data = target / (source[:-4] + "_data")
+        if data.is_dir():
+            (ebin / (name + "_data")).symlink_to(data)
+    return files
+
+
+def compile_inputs(tree, env, ebin, files):
+    target = tree / "erts/emulator/test"
+    helpers = ["erts_test_utils", "crypto_reference", "random_iolist", "ext_records",
+               "trace_sessions", "dummy", "literal_area_collector_test"]
+    files["original"].extend(target / (m + ".erl") for m in helpers)
+    files["original"].extend([tree / "lib/common_test/test_server/ts_install_cth.erl",
+                              HERE / "native_coverage_cth.erl", HERE / "native_idle_SUITE.erl",
+                              HERE / "native_scan.erl"])
+
+    def compile_batch(batch):
+        opts, paths = batch
+        subprocess.run([tree / "bin/erlc", "-W0", "+deterministic", "+debug_info",
+                        "-I", target, "-o", ebin, *opts, *paths],
+                       env=env, cwd=ebin, check=True)
+
+    batches = [(OPTIONS[kind], paths[i:i+6]) for kind, paths in files.items()
+               for i in range(0, len(paths), 6)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(compile_batch, batches))
+    subprocess.run([tree / "bin/erl", "-noshell", "-pa", ebin, "-eval",
+                    "ok=native_scan:main(init:get_plain_arguments()), halt().",
+                    "-extra", ebin], cwd=ebin, env=env, check=True)
+    return json.loads((ebin / "calls.json").read_text())
+
+
 def prepare(work, ebin):
     tree = work / "otp"
     manifest = json.loads((work / "build.json").read_text())
@@ -98,25 +165,35 @@ def prepare(work, ebin):
         ["make", "-s", "-f", "Makefile", "-f", TEST / "inventory/modules.mk", "-f", "-",
          "coverage-manifest"], cwd=target, env=env, text=True,
         input="coverage-manifest: ; @echo $(INVENTORY_SUITES)\n").split()
-    subprocess.run([tree / "bin/erlc", "-o", ebin, "+deterministic",
-                    tree / "lib/common_test/test_server/ts_install_cth.erl",
-                    TEST / "inventory/emulator_inventory.erl", target / "beam_SUITE.erl",
-                    HERE / "native_coverage_cth.erl", HERE / "native_idle_SUITE.erl"],
+    subprocess.run([tree / "bin/erlc", "-o", ebin, "+deterministic", "+debug_info",
+                    TEST / "inventory/emulator_inventory.erl"],
                    env=env, cwd=ebin, check=True)
-    data = target / "beam_SUITE_data"
-    (ebin / data.name).symlink_to(data)
     report = subprocess.check_output(
         [tree / "bin/erl", "-noshell", "-pa", ebin, "-eval",
          "ok=emulator_inventory:main(init:get_plain_arguments()), halt().",
          "-extra", "all", *modules], cwd=target, env=env)
     (ebin / "inventory.json").write_bytes(report)
+    inventory = json.loads(report)
+    rows = catalog(inventory)
+    expanded = manifest["commit"] == isolation.REVISION
+    selected = {json.loads(k)[0] for k, kind, _ in rows
+                if kind == "isolated" or expanded and kind == "review"}
+    files = sources(inventory, target, ebin, selected)
+    graph = compile_inputs(tree, env, ebin, files)
+    rows, audit = isolation.classify(rows, graph) if expanded else (rows, [])
+    (ebin / "classification.json").write_text(json.dumps(audit, indent=2) + "\n")
+    framework = sorted(m for m in selected if not {"init_per_suite/1", "end_per_suite/1"}
+                       .intersection(graph[m]["exports"]))
+    data = target / "beam_SUITE_data"
     notes = llvm("llvm-readelf", "-n", tree / manifest["binary"]).decode()
     build_id, = re.findall(r"Build ID: (\w+)", notes)
     version = (tree / "erts/vsn.mk").read_text()
     erts, = re.findall(r"^VSN\s*=\s*(\S+)", version, re.M)
     otp = (tree / "OTP_VERSION").read_text().split(".")[0]
-    manifest.update(elf_id=build_id, runtime=dict(otp=otp, erts=erts, flavor="jit"),
+    manifest.update(elf_id=build_id, framework=framework,
+                    classification=digest(ebin / "classification.json"),
+                    runtime=dict(otp=otp, erts=erts, flavor="jit"),
                     engine={f.name: digest(f) for f in HERE.glob("*.py") if f.name != "tests.py"},
                     vm_args=VM_ARGS, inventory=digest(ebin / "inventory.json"),
                     inputs={f.name: digest(f) for f in [*ebin.glob("*.beam"), *data.glob("*.S")]})
-    return manifest, catalog(json.loads(report))
+    return manifest, rows

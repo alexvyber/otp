@@ -19,6 +19,7 @@
 # %CopyrightEnd%
 """Resume a campaign with one coordinator, private VMs and one SQLite writer."""
 
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import fcntl
@@ -45,17 +46,21 @@ def campaign(db, work, manifest, catalog, ebin, keys, jobs, timeout, retries):
     done = set(db.execute("SELECT test,attempt FROM runs WHERE status='ok'"))
     todo = [(key, n) for n in (1, 2) for key in [None, *keys] if (key, n) not in done]
     for _ in range(retries + 1):
-        pending = []
+        pending = deque()
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            for key, n in todo:
-                folder = Path(tempfile.mkdtemp(dir=work, prefix="run-"))
-                with db:
-                    run = db.execute("INSERT INTO runs(test,attempt,folder,status) "
-                                     "VALUES(?,?,?,'running')", (key, n, folder.name)).lastrowid
-                future = pool.submit(attempt, work, manifest, ebin, folder, key, timeout)
-                pending.append((run, key, n, folder, future))
-            todo = []
-            for run, key, n, folder, future in pending:
+            # A completed future retains a full LLVM counter set. Bound both
+            # the number of live results and the number of 'running' rows.
+            queue, todo = deque(todo), []
+            while queue or pending:
+                while queue and len(pending) < jobs:
+                    key, n = queue.popleft()
+                    folder = Path(tempfile.mkdtemp(dir=work, prefix="run-"))
+                    with db:
+                        run = db.execute("INSERT INTO runs(test,attempt,folder,status) "
+                                         "VALUES(?,?,?,'running')", (key, n, folder.name)).lastrowid
+                    future = pool.submit(attempt, work, manifest, ebin, folder, key, timeout)
+                    pending.append((run, key, n, folder, future))
+                run, key, n, folder, future = pending.popleft()
                 try:
                     elapsed, result = future.result()
                     plan.verify_build(work, manifest)
@@ -79,6 +84,15 @@ def campaign(db, work, manifest, catalog, ebin, keys, jobs, timeout, retries):
     raise RuntimeError(f"{len(todo)} incomplete measurements. Inspect runs and resume.")
 
 
+def partition(keys, shard):
+    if not shard:
+        return keys
+    first, count = map(int, shard.split("/"))
+    if not 1 <= first <= count <= len(keys):
+        raise ValueError("Expected SHARD=i/n with 1 <= i <= n <= selected cases")
+    return sorted(keys)[first-1::count]
+
+
 def run(work, env, jobs):
     with (work / "campaign.lock").open("a") as lock, closing(
             sqlite3.connect(work / "index.sqlite")) as db:
@@ -86,6 +100,15 @@ def run(work, env, jobs):
         ebin = Path(tempfile.mkdtemp(dir=work, prefix="inputs-"))
         manifest, catalog = plan.prepare(work, ebin)
         keys = index.select(catalog, env.get("TEST"), env.get("SUITE"), env.get("ALL") == "1")
+        if env.get("SHARD"):
+            if env.get("ALL") != "1":
+                raise ValueError("Sharding requires ALL=1")
+            keys = partition(keys, env["SHARD"])
+            manifest.update(shard=env["SHARD"], assigned=len(keys))
+        if env.get("PLAN_SHA256") and env["PLAN_SHA256"] != manifest["classification"]:
+            raise ValueError("Classification changed")
+        (ebin / "assigned.json").write_text(json.dumps([json.loads(k) for k in keys]) + "\n")
+        print(json.dumps(dict(inputs=ebin.name, assigned=len(keys))), flush=True)
         campaign(db, work, manifest, catalog, ebin, keys, jobs,
                  int(env.get("TIMEOUT") or 180), int(env.get("RETRIES") or 0))
         print(json.dumps(index.summary(db)))
@@ -102,10 +125,15 @@ def main(action, env=os.environ):
         build.build(work, env.get("OTP_REV") or "HEAD", jobs)
     elif action == "run":
         run(work, env, jobs)
+    elif action == "classify":
+        ebin = Path(tempfile.mkdtemp(dir=work, prefix="inputs-"))
+        manifest, catalog = plan.prepare(work, ebin)
+        print(json.dumps(dict(inputs=ebin.name, sha256=manifest["classification"],
+                              dispositions=Counter(row[1] for row in catalog))))
     elif action == "query":
         with closing(sqlite3.connect((work / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             for row in index.query(db, env.get("TEST"), env.get("FUNCTION"), env.get("SOURCE"),
                                    env.get("VIEW") or "raw", env.get("GAPS") == "1"):
                 print(json.dumps(row))
     else:
-        raise ValueError("Expected build, run or query")
+        raise ValueError("Expected build, classify, run or query")

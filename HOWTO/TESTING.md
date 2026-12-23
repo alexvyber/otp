@@ -155,8 +155,9 @@ Measure emulator tests with LLVM
 The [native coverage runner](../erts/emulator/test/native_coverage/README.md)
 builds an instrumented Linux JIT emulator, reads the inventory from the
 measured revision, and records per-test C/C++ function entries and
-branch outcomes. The first supported isolation unit is a single
-`beam_SUITE` case. Other cases get explicit dispositions in the index.
+branch outcomes. Run `make -s coverage-classify` from the emulator test
+directory with `WORK` set to the completed build. Inspect each decision
+before distributing eligible cases with `ALL=1` and `SHARD=i/n`.
 
 The [coverage explorer](../erts/emulator/test/coverage_explorer/README.md)
 reads a campaign's SQLite index and matching source tree. Use it to

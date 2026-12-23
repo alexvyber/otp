@@ -21,7 +21,7 @@
 #
 
 # Discovery only reads the sources and the module lists below.
-INVENTORY_TARGETS := inventory inventory-test coverage-build coverage-run coverage-query coverage-test
+INVENTORY_TARGETS := inventory inventory-test coverage-build coverage-classify coverage-run coverage-query coverage-test
 INVENTORY_GOALS := $(filter $(INVENTORY_TARGETS),$(MAKECMDGOALS))
 ifeq ($(INVENTORY_GOALS),)
 include $(ERL_TOP)/make/target.mk
@@ -217,9 +217,9 @@ inventory:
 inventory-test:
 	@escript inventory/emulator_inventory_tests.erl $(INVENTORY_SUITES)
 
-.PHONY: coverage-build coverage-run coverage-query coverage-test
-export WORK OTP_REV JOBS TIMEOUT RETRIES TEST SUITE ALL FUNCTION SOURCE VIEW GAPS
-coverage-build coverage-run coverage-query:
+.PHONY: coverage-build coverage-classify coverage-run coverage-query coverage-test
+export WORK OTP_REV JOBS TIMEOUT RETRIES TEST SUITE ALL SHARD PLAN_SHA256 FUNCTION SOURCE VIEW GAPS
+coverage-build coverage-classify coverage-run coverage-query:
 	@python3 -B -m native_coverage $(patsubst coverage-%,%,$@)
 
 coverage-test:

@@ -22,10 +22,12 @@
 -export([run/4, id/1, init/2, pre_init_per_testcase/4, post_end_per_testcase/5]).
 
 run(Dir, Log, Suite, Name) ->
-    {module,beam_SUITE} = code:ensure_loaded(beam_SUITE),
-    {module,native_idle_SUITE} = code:ensure_loaded(native_idle_SUITE),
+    %% One trusted inventory selector per fresh VM. Reuse an instrumented
+    %% module during the hook self-test instead of replacing its cover code.
+    Module = list_to_atom(Suite),
+    {module,Module} = code:ensure_loaded(Module),
     {Ok,Failed,{User,Auto}} =
-        ct:run_test([{dir,Dir}, {suite,list_to_existing_atom(Suite)},
+        ct:run_test([{dir,Dir}, {suite,Module},
                      {testcase,list_to_existing_atom(Name)}, {logdir,Log},
                      {auto_compile,false}, {enable_builtin_hooks,false},
                      {ct_hooks,[{?MODULE,filename:join(Log, "events.jsonl")}]}]),
@@ -51,6 +53,9 @@ post_end_per_testcase(Suite, Name, Config, Result, File) ->
 event(File, Phase, Suite, Name, Config) ->
     Leaf = proplists:get_value(tc_group_properties, Config, []),
     Parents = proplists:get_value(tc_group_path, Config, []),
-    Path = [proplists:get_value(name, G) || G <- lists:reverse([Leaf|Parents]), G =/= []],
+    %% CT adds this synthetic suite property when ct_framework supplies
+    %% both suite callbacks. Do not ignore actual group properties.
+    Path = [proplists:get_value(name, G) || G <- lists:reverse([Leaf|Parents]),
+                                           G =/= [], G =/= [{suite,Suite}]],
     Row = #{phase => Phase, suite => Suite, testcase => Name, groups => Path},
     ok = file:write_file(File, [json:encode(Row), $\n], [append]).

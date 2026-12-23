@@ -40,7 +40,7 @@ WORK = Path(os.environ["WORK"]).resolve()
 cov = coverage.Coverage(config_file=False, branch=True, data_file=None,
                         include=[str(HERE / "*.py")], omit=[str(HERE / "tests.py")])
 cov.start()
-from . import build, index, plan, profiles, runner
+from . import build, index, isolation, plan, profiles, runner
 
 SUITE = "beam_SUITE"
 CASE = "heap_sizes"
@@ -335,6 +335,20 @@ class Database(Temp):
         self.assertEqual(index.summary(self.db)["statuses"], {"failed": 1, "ok": 4})
         self.assertEqual(len(set(r[0] for r in self.db.execute("SELECT folder FROM runs"))), 5)
 
+    def test_bounded_results(self):
+        counts = []
+
+        def verify(*_):
+            counts.append(self.db.execute(
+                "SELECT count(*) FROM runs WHERE status='running'").fetchone()[0])
+
+        with patch.object(plan, "verify_build", side_effect=verify), \
+                patch.object(profiles, "measure", return_value=(42, "profile", self.points)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            runner.campaign(self.db, self.work, {}, CATALOG, self.work, [KEY], 2, 1, 0)
+        self.assertEqual(counts, [2, 2, 2, 1])
+        self.assertEqual(index.summary(self.db)["statuses"], {"ok": 4})
+
     def test_unaccepted(self):
         with patch.object(profiles, "measure", side_effect=profiles.Skipped("skip")), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -375,6 +389,130 @@ class Database(Temp):
             self.assertRaises(ValueError, runner.main, "run", opts)
 
 
+class Isolation(Temp):
+    @staticmethod
+    def module(**functions):
+        return dict(exports=list(functions), on_load=[],
+                    functions={k: [[None, calls]] for k, calls in functions.items()})
+
+    def test_graph(self):
+        suite = self.module(**{"run/1": [["helper", "f/1"]], "run/0": []})
+        helper = self.module(**{"f/1": [["helper", "f/1"], ["erlang", "is_atom/1"]]})
+        graph = {"demo_SUITE": suite, "helper": helper}
+        check = lambda: isolation.inspect("demo_SUITE", "run", graph)
+        self.assertEqual(check()[0], "isolated")
+        helper["functions"]["load/0"] = [[None, [["peer", "start_link/1"]]]]
+        helper["on_load"] = ["load/0"]
+        self.assertEqual(check(), ("peer-node", "peer:start_link/1"))
+        helper["on_load"] = []
+        helper["functions"]["f/1"] = [[None, [["helper", "absent/1"]]]]
+        self.assertEqual(check()[0], "missing-function")
+        suite["exports"].append("init_per_suite/1")
+        self.assertEqual(check()[0], "missing-callback")
+        suite["exports"].remove("run/1")
+        self.assertEqual(check()[0], "missing-export")
+
+    def test_callback_selectors(self):
+        suite = self.module(**{"go/1": [], "stop/1": [], "init_per_testcase/2": []})
+        suite["functions"]["init_per_testcase/2"] = [
+            ["go", [["os", "type/0"]]], ["stop", [["os", "cmd/1"]]], [None, []]]
+        graph = {"demo": suite}
+        self.assertEqual(isolation.inspect("demo", "go", graph)[0], "isolated")
+        self.assertEqual(isolation.inspect("demo", "stop", graph)[0], "unverified-module")
+        suite["functions"]["init_per_testcase/2"][-1][1].append(["erlang", "halt/0"])
+        self.assertEqual(isolation.inspect("demo", "go", graph)[0], "external-runtime")
+
+    def test_unknowns_and_dynamic_calls(self):
+        for mod, fn in [("dynamic", "arity"), ("dynamic", "remote"), ("erlang", "spawn/3"),
+                        ("erlang", "apply/3"), ("erlang", "spawn_link/2")]:
+            self.assertEqual(isolation.dependency(mod, fn), "dynamic-call")
+        self.assertIsNone(isolation.dependency("erlang", "spawn/1"))
+        self.assertEqual(isolation.dependency("erl_ddll", "load_driver/2"), "external-runtime")
+        self.assertEqual(isolation.dependency("new_service", "start/0"), "unverified-module")
+        suite = self.module(**{"ctz/1": [["dynamic", "remote"]]})
+        for module in ("other", "bitops_SUITE"):
+            self.assertEqual(isolation.inspect(module, "ctz", {module: suite})[0],
+                             "isolated" if module == "bitops_SUITE" else "dynamic-call")
+
+    def test_retains_prior_decisions(self):
+        keys = [json.dumps(["demo", [], "run", i]) for i in (1, 2)]
+        rows = [*CATALOG, (keys[0], "review", "[]"), (keys[1], "review", "[]")]
+        classified, audit = isolation.classify(rows, {})
+        self.assertEqual(classified[0], CATALOG[0])
+        self.assertEqual([x["disposition"] for x in audit], ["ambiguous-selector"] * 2)
+        for group in ("group", "repeat", "sequence", "parallel", "skipped", "cross-suite"):
+            held = [(KEY, group, "[]")]
+            self.assertEqual(isolation.classify(held, {}), (held, []))
+
+    def test_source_guards(self):
+        def generate(source, name, selected):
+            item = dict(suite=name, source=source, variant="no_opt")
+            report = dict(reports=[dict(suites=[item])])
+            plan.sources(report, self.work, self.work, selected)
+
+        module = "example_no_opt_SUITE"
+        self.assertRaisesRegex(ValueError, "Invalid suite", generate,
+                               "../example_SUITE.erl", module, {module})
+        self.assertRaisesRegex(ValueError, "Missing selected", generate,
+                               "example_SUITE.erl", module, {"other"})
+        (self.work / "example_SUITE.erl").write_text("-module(other).")
+        self.assertRaisesRegex(ValueError, "Missing variant", generate,
+                               "example_SUITE.erl", module, {module})
+
+    def test_exact_partition(self):
+        keys = [str(x) for x in range(41)]
+        self.assertEqual(runner.partition(keys, ""), keys)
+        for n in (1, 2, 3, 5, 41):
+            shards = [runner.partition(keys[::-1], f"{i}/{n}") for i in range(1, n+1)]
+            sizes = list(map(len, shards))
+            self.assertLessEqual(max(sizes)-min(sizes), 1)
+            self.assertEqual(sorted(sum(shards, [])), sorted(keys))
+        for bad in ("0/1", "3/2", "1/42", "1", "x/y", "1/0", "1/1/1"):
+            self.assertRaises(ValueError, runner.partition, keys, bad)
+
+    def test_classification_cli_and_shard_guard(self):
+        args = dict(WORK=str(self.work), ALL="1", SHARD="1/1", PLAN_SHA256="same")
+        output = io.StringIO()
+        with patch.object(plan, "prepare", return_value=({"classification": "same"}, CATALOG)), \
+                contextlib.redirect_stdout(output):
+            runner.main("classify", args)
+            self.assertEqual(json.loads(output.getvalue())["dispositions"], {"isolated": 1})
+            with patch.object(runner, "campaign") as run:
+                self.assertRaisesRegex(ValueError, "requires ALL", runner.main, "run",
+                                       dict(args, ALL="", TEST=LABEL))
+                self.assertRaisesRegex(ValueError, "changed", runner.main, "run",
+                                       dict(args, PLAN_SHA256="different"))
+                run.assert_not_called()
+            with patch.object(profiles, "measure", return_value=(1, "sha", points(function()))), \
+                    patch.object(plan, "verify_build"):
+                runner.main("run", args)
+            assignment, = self.work.glob("inputs-*/assigned.json")
+            self.assertEqual(json.loads(assignment.read_text()), [ID])
+
+    def test_framework_ownership(self):
+        log = LOG.replace(SUITE + ":init", "ct_framework:init").replace(
+            SUITE + ":end", "ct_framework:end")
+        profiles.verify_log(log, SUITE, CASE, framework=True)
+        self.assertRaises(ValueError, profiles.verify_log, log, SUITE, CASE)
+        self.assertRaises(ValueError, profiles.verify_log, LOG, SUITE, CASE, True)
+        self.assertRaises(ValueError, profiles.verify_log,
+                          log.replace(SUITE + ":" + CASE, "ct_framework:" + CASE), SUITE, CASE, True)
+
+    def test_shard_owns_both_attempts(self):
+        catalog = sorted(CATALOG + [(OTHER, "isolated", "[]")])
+        env = dict(WORK=str(self.work), ALL="1", SHARD="1/2")
+        with patch.object(plan, "prepare", side_effect=lambda *_: ({}, catalog)), \
+                patch.object(profiles, "measure", return_value=(1, "sha", points(function()))) as measure, \
+                patch.object(plan, "verify_build"), contextlib.redirect_stdout(io.StringIO()):
+            runner.main("run", env)
+            runner.main("run", env)
+            self.assertRaisesRegex(ValueError, "mismatch", runner.main, "run", dict(env, SHARD="2/2"))
+        self.assertEqual(measure.call_count, 4)
+        with contextlib.closing(sqlite3.connect(self.work / "index.sqlite")) as db:
+            self.assertEqual(set(db.execute("SELECT test,attempt FROM runs")),
+                             {(None, 1), (None, 2), (OTHER, 1), (OTHER, 2)})
+
+
 class BuiltOTP(Temp):
     @classmethod
     def setUpClass(cls):
@@ -385,7 +523,20 @@ class BuiltOTP(Temp):
 
     def test_inventory(self):
         self.assertEqual(len(self.cases), 2258)
-        self.assertEqual(len(index.select(self.cases, "", "", True)), 12)
+        keys = index.select(self.cases, "", "", True)
+        self.assertEqual(len(keys), 737)
+        audit = json.loads((self.ebin / "classification.json").read_text())
+        self.assertEqual(len(audit), 1328)
+        original = plan.catalog(json.loads((self.ebin / "inventory.json").read_text()))
+        reviewed = {json.dumps(x["id"]): x["disposition"] for x in audit}
+        self.assertEqual(set(reviewed), {key for key, d, _ in original if d == "review"})
+        self.assertEqual(self.cases, [(k, reviewed.get(k, d), s) for k, d, s in original])
+        self.assertTrue(all(x["reason"] and x["disposition"] != "review" for x in audit))
+        self.assertEqual(self.manifest["classification"],
+                         "bcbf065c84566f24a401ae1e5414925e6a3c9b35b31768307698df72fdb6917a")
+        self.assertEqual(len({tuple(json.loads(k)[::2]) for k in keys}), len(keys))
+        self.assertIn("after_SUITE", self.manifest["framework"])
+        self.assertNotIn(SUITE, self.manifest["framework"])
         self.assertEqual(self.manifest["runtime"]["flavor"], "jit")
 
     def test_probe(self):
@@ -397,6 +548,57 @@ class BuiltOTP(Temp):
         self.assertTrue(any(k[7] == "true" and n > 0 for k, n in heap))
         self.assertTrue(any(k[7] == "false" and n > 0 for k, n in heap))
         self.assertTrue(any(k[0].endswith(".cpp") for k in counters))
+
+    def test_scanner(self):
+        src = self.work / "sample_SUITE.erl"
+        src.write_text("""
+            -module(sample_SUITE).
+            -import(lists, [reverse/1]).
+            -export([run/1, init_per_testcase/2]).
+            -on_load(setup/0).
+            setup() -> ok.
+            init_per_testcase(another, _) -> erlang:halt();
+            init_per_testcase(_, Config) -> Config.
+            run(M) ->
+                [reverse([]), fun setup/0, fun lists:sort/1, fun M:foo/1,
+                 M:foo(), spawn(sample_SUITE, run, [M]), apply(sample_SUITE, run, M)].
+        """)
+        expr = """
+            [Dir,Source] = init:get_plain_arguments(),
+            {ok,_} = cover:start(),
+            {ok,native_scan} = cover:compile(filename:join(Source,"native_scan.erl")),
+            {ok,sample_SUITE} = compile:file("sample_SUITE.erl",[debug_info]),
+            ok = native_scan:main([Dir]),
+            {ok,{native_scan,{Hit,0}}} = cover:analyse(native_scan,coverage,module),
+            {ok,Calls} = cover:analyse(native_scan,calls,clause),
+            [] = [K || {K,0} <- Calls],
+            io:format("native_scan ~B/~B lines, ~B clauses~n",[Hit,Hit,length(Calls)]),
+            halt().
+        """
+        subprocess.run([WORK / "otp/bin/erl", *profiles.VM_ARGS, "-eval", expr,
+                        "-extra", self.work, HERE], cwd=self.work,
+                       env=build.environment(self.work), check=True, timeout=120)
+        graph = json.loads((self.work / "calls.json").read_text())["sample_SUITE"]
+        self.assertEqual(graph["on_load"], ["setup/0"])
+        self.assertEqual(graph["functions"]["init_per_testcase/2"][0][0], "another")
+        self.assertEqual(sorted(graph["functions"]["run/1"][0][1]),
+                         sorted([["dynamic", "arity"], ["dynamic", "remote"],
+                                 ["dynamic", "reference"], ["lists", "reverse/1"],
+                                 ["lists", "sort/1"], ["sample_SUITE", "run/1"],
+                                 ["sample_SUITE", "setup/0"]]))
+
+    def test_generated_and_framework_probes(self):
+        for suite, case in [("bs_match_misc_no_opt_SUITE", "bad_bs_match"),
+                            ("bs_construct_stripped_types_SUITE", "append_empty_is_same"),
+                            ("atomics_SUITE", "bad")]:
+            with self.subTest(suite=suite):
+                folder = self.work / suite
+                folder.mkdir()
+                _, _, counters = profiles.measure(WORK, self.manifest, self.ebin, folder,
+                                                   suite, case, 180)
+                self.assertTrue(any(counters.values()))
+                events = (folder / "events.jsonl").read_text().splitlines()
+                self.assertEqual(json.loads(events[0])["suite"], suite)
 
     def test_hook(self):
         # Use the actual idle CT run for Erlang statement and clause coverage.

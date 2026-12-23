@@ -40,6 +40,7 @@ with SQLite. The test target also needs Python's `coverage` package.
 ```sh
 export WORK=$(mktemp -d)
 make coverage-build OTP_REV=d7a1f7dd393ae7aa3ff1c86885d73fc75220fc7a JOBS=6
+make -s coverage-classify
 make coverage-test
 make coverage-run TEST=beam_SUITE:heap_sizes
 make coverage-run SUITE=beam_SUITE JOBS=2
@@ -53,21 +54,82 @@ the instrumented emulator and supporting OTP applications, and writes
 The build uses OTP's compiler server. The measured VMs run separately
 with two schedulers, one async thread and no distributed node.
 
-Select one of `TEST=module:case`, `SUITE=module` or `ALL=1`. The latter
-means all reviewed, eligible cases. The initial allowlist contains the
-12 ungrouped cases in `beam_SUITE`. The index also accounts for all other
-IDs. They can require review, group fixtures, sequencing, parallel
-execution, repeats or cross-suite state. For example, `a_SUITE` starts
-timers that `z_SUITE` checks later. The index retains each spec's skip
-reasons. A case skipped in every spec is ineligible.
+## Inspect eligibility
 
-The runner compiles the original suite and hook against the measured
-revision. It exposes the original assembly fixtures through a data
-directory link. Each test gets two attempts in fresh VMs with private
-working, log, home, temporary and profile directories. Two idle controls
-per campaign use the same Common Test suite hook and suite callbacks.
-Each VM runs one case. A separate observer records the actual group path,
-case start and finish.
+`coverage-classify` reads the measured inventory and compiles the suites.
+It prints the input directory, classification digest and disposition counts.
+It never starts a Common Test case or opens the measurement index. Inspect
+`$WORK/inputs-*/classification.json` for the decision and reason for each
+previously unclassified ID, `inventory.json` for spec and group membership,
+and `calls.json` for the compiled call graph. Each invocation has a new
+inputs directory. Classification requires a completed build.
+
+The expanded policy applies to the OTP revision in the example. Earlier
+pilot behavior remains available on other revisions. Use a fresh campaign
+when changing engine versions. The existing inventory rules keep groups,
+sequences, parallel cases, repeats, cross-suite state, and cases skipped
+in all specs out of the expanded pool. For example, `a_SUITE` starts timers
+that `z_SUITE` checks later.
+
+| Decision on the 1,328 review cases | IDs |
+| --- | ---: |
+| Eligible for a private VM | 725 |
+| Native fixtures required | 260 |
+| External runtime or VM control | 140 |
+| Unresolved dynamic call | 65 |
+| Resource limits or stress inputs | 50 |
+| Peer node required | 48 |
+| Unverified module dependency | 31 |
+| Ambiguous selector | 4 |
+| Missing function definition | 3 |
+| Benchmark | 2 |
+
+The scanner reads abstract code from compiled BEAMs. It follows calls,
+captured functions and literal module/function/argument lists from the
+testcase, metadata callbacks, setup, teardown and on-load functions.
+Testcase-specific callback clauses for other literal names are excluded.
+Guards and wildcard clauses are treated as possible paths. The first
+blocking dependency supplies the reason. The policy also records reviewed
+library boundaries, resource-intensive cases and suite-wide prerequisites.
+Generated variants use the emulator Makefile's module names and compiler
+options. The source checkout stays unchanged.
+
+Eligibility is a scheduling decision. Static analysis cannot establish
+independence for arbitrary Erlang code, runtime-generated calls, implicit
+ordering assumptions or all side effects. Run trusted inputs in an isolated
+environment with read-only sources, no host services and resource limits.
+A classified case can still fail, skip or time out. Only verified successful
+attempts enter the hit index.
+
+## Run and distribute eligible cases
+
+Select one of `TEST=module:case`, `SUITE=module` or `ALL=1`. Explicit
+selectors reject ineligible matches. `ALL=1` selects the 725 newly
+eligible IDs plus the original 12 `beam_SUITE` cases. To divide the work,
+build in independent work directories and run `coverage-classify` on
+each host. Confirm the same measured revision and classification digest.
+Supply that digest to both workers as `PLAN_SHA256`.
+
+```sh
+# On the first host
+make coverage-run ALL=1 SHARD=1/2 PLAN_SHA256="$digest" JOBS=4 TIMEOUT=360 RETRIES=1
+# On the second host
+make coverage-run ALL=1 SHARD=2/2 PLAN_SHA256="$digest" JOBS=6 TIMEOUT=360 RETRIES=1
+```
+
+`SHARD=i/n` selects every nth sorted eligible ID starting at the one-based
+position i. The two example workers own 369 and 368 cases. Each writes
+`assigned.json` alongside its classification and records its shard in
+the build manifest. Keep each SQLite file and source tree together.
+Compare test IDs across workers. Point IDs, binaries, counters and idle
+controls belong to their own build.
+
+Each test gets two attempts in fresh VMs with private working, log, home,
+temporary and profile directories. Two idle controls run on each worker.
+The runner checks the actual group path and execution identity, including
+the expected Common Test default callbacks for suites that omit both
+suite callbacks. The coordinator bounds outstanding LLVM results by
+`JOBS` so completed profiles cannot accumulate across the whole queue.
 
 Use `JOBS` for concurrent workers (default 1), `TIMEOUT` for the VM
 deadline in seconds (default 180), and `RETRIES` for additional rounds
@@ -125,8 +187,9 @@ Conditions expanded from headers keep their physical sites. Header-defined
 functions, separate libraries and executables, emitted JIT instructions
 and compiler-folded conditions are outside this measure.
 
-`coverage-test` requires the completed build. It checks the Python
-engine's statement and branch coverage and the Erlang observer and idle
-suite's executable lines and clauses. Tests include a compiled C/C++
-fixture with known outcomes, a real Common Test control and a measured
-`beam_SUITE:heap_sizes` probe.
+`coverage-test` targets the pinned build in the example. It checks the
+Python engine's statement and branch coverage and the Erlang scanner,
+observer and idle suite's executable lines and clauses. Tests check all
+classification decisions, partitioning and resume behavior, compile a
+C/C++ fixture, and run a real idle control, generated variants, a suite
+with framework callbacks, and a measured `beam_SUITE:heap_sizes` probe.
