@@ -20,9 +20,15 @@
 # %CopyrightEnd%
 #
 
+# Discovery only reads the sources and the module lists below.
+INVENTORY_GOALS := $(filter inventory inventory-test,$(MAKECMDGOALS))
+ifeq ($(INVENTORY_GOALS),)
 include $(ERL_TOP)/make/target.mk
 
 include $(ERL_TOP)/make/$(TARGET)/otp.mk
+else ifneq ($(filter-out inventory inventory-test,$(MAKECMDGOALS)),)
+$(error Run inventory targets separately from normal build targets)
+endif
 
 EBIN = .
 
@@ -198,6 +204,23 @@ TEST_SPEC_FILES= emulator.spec \
 		 emulator_trace.spec \
                  emulator_node_container_SUITE.spec
 
+ifneq ($(INVENTORY_GOALS),)
+
+# Pass generated module names together with the original source module.
+INVENTORY_SUITES = $(filter %_SUITE,$(MODULES)) \
+  $(join $(addsuffix :,$(NO_OPT_MODULES)),$(addsuffix _SUITE:no_opt,$(NO_OPT))) \
+  $(join $(addsuffix :,$(STRIPPED_TYPES_MODULES)),$(addsuffix _SUITE:stripped_types,$(STRIPPED_TYPES)))
+INVENTORY_SPEC ?= emulator.spec
+
+.PHONY: inventory inventory-test
+inventory:
+	@escript inventory/emulator_inventory.erl "$(INVENTORY_SPEC)" $(INVENTORY_SUITES)
+
+inventory-test:
+	@escript inventory/emulator_inventory_tests.erl $(INVENTORY_SUITES)
+
+else
+
 # ----------------------------------------------------
 # Release directory specification
 # ----------------------------------------------------
@@ -266,3 +289,4 @@ release_tests_spec: make_emakefile
 
 release_docs_spec:
 
+endif

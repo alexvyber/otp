@@ -59,6 +59,59 @@ of the places where you can expect to find tests:
 * $ERL_TOP/erts/emulator/test/
 * $ERL_TOP/erts/epmd/test/
 
+Inventory the emulator tests
+----------------------------
+
+From the top of a trusted source tree, run GNU Make with an installed
+Erlang/OTP on your path. These targets work before configuring OTP. They
+use `escript`, Common Test, the standard library `json` module, and the
+headers used by the suites, including EUnit and Syntax Tools.
+
+```bash
+make -s -C erts/emulator/test inventory > emulator.json
+make -s -C erts/emulator/test inventory INVENTORY_SPEC=emulator_bench.spec
+make -s -C erts/emulator/test inventory-test
+```
+
+`inventory` prints one JSON document for `emulator.spec` by default.
+Use `INVENTORY_SPEC` to select another `emulator*.spec` file from the same
+directory. For example, the benchmark spec explicitly selects groups
+that a suite may omit from `all/0`. The legacy `.spec.win` format is
+outside the scope of this tool.
+
+The inventory reads the Makefile module lists, including generated
+variants, and preprocesses the original sources. It evaluates discovery
+expressions in `all/0`, `groups/0` and their helpers. It does not load the
+suites, invoke setup or teardown, or run test cases. The separate
+`inventory-test` target uses EUnit and compiles a sample of suites in
+memory to compare their declarations with Common Test.
+
+In schema 1, each item in `suites` names its source, variant, exported
+setup and teardown callbacks, discovery status and ordered `cases`.
+A case ID is an array containing the suite module, outermost-to-innermost
+group names, testcase name and one-based occurrence within that path.
+For example, one test in `port_trace_SUITE` has two distinct IDs.
+
+```json
+[
+  ["port_trace_SUITE", ["legacy_pre_post"], "port_specs", 1],
+  ["port_trace_SUITE", ["dynamic_pre_post"], "port_specs", 1]
+]
+```
+
+`order` is the declaration order within the selected suite. Group entries
+record serial, parallel or sequence execution and the original properties.
+A group with `{repeat,50}` has a single set of case rows with a repeat
+property of 50. `case_count` includes cases with explicit spec skips.
+`skipped_cases` counts these rows once each. Their `skip_reasons` come
+from the top-level `skip_rules`.
+
+This is a plan for the host and preprocessor environment used for discovery.
+Runtime hooks, setup, randomization and conditions can change what runs.
+Unsupported helpers or group forms and missing dependencies produce an
+`unresolved` suite with a reason and a nonzero exit status. Check the exit
+status before using a report as a complete inventory.
+
 Writing tests
 -------------
 
